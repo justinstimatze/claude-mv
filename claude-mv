@@ -54,6 +54,83 @@ from typing import Any, NoReturn
 
 VERSION = "0.9.0"
 
+# ── Platform helpers ──────────────────────────────────────────────────
+IS_WINDOWS = os.name == "nt"
+
+# Path separators we accept after a project root. On Windows both / and \
+# may appear (os.path.realpath produces \, but JSON config sometimes stores /).
+PATH_SEPS: tuple[str, ...] = ("/", "\\") if IS_WINDOWS else ("/",)
+
+
+def is_path_under(child: str, parent: str) -> bool:
+    """True if child equals parent or is nested under parent."""
+    if child == parent:
+        return True
+    return any(child.startswith(parent + s) for s in PATH_SEPS)
+
+
+def is_strictly_under(child: str, parent: str) -> bool:
+    """True if child is strictly nested under parent (not equal)."""
+    return any(child.startswith(parent + s) for s in PATH_SEPS)
+
+
+def path_segments(p: str) -> list[str]:
+    """Split a path into non-empty segments. On Windows, accepts /, \\, and :."""
+    if IS_WINDOWS:
+        return [x for x in re.split(r"[\\/:]", p) if x]
+    return [x for x in p.split("/") if x]
+
+
+def pid_alive(pid: int | None) -> bool:
+    """Cross-platform PID liveness check.
+
+    Note: on Windows, os.kill(pid, 0) does NOT probe — it calls TerminateProcess
+    with exit code 0 and would actually kill the process. We must use OpenProcess
+    + GetExitCodeProcess via ctypes instead.
+    """
+    if pid is None:
+        return False
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            from ctypes import wintypes
+        except ImportError:
+            return False
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        try:
+            handle = kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
+            )
+        except (OSError, ValueError):
+            return False
+        if not handle:
+            return False
+        try:
+            exit_code = wintypes.DWORD()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+    else:
+        try:
+            os.kill(pid, 0)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
+        except OSError:
+            return False
+
+
+def json_string_content(s: str) -> str:
+    """Return the JSON encoding of s without surrounding quotes.
+
+    On Windows this doubles backslashes (path separator becomes \\\\ on disk).
+    On posix it is usually a no-op."""
+    return json.dumps(s)[1:-1]
+
 # ── Exit codes ────────────────────────────────────────────────────────
 EXIT_OK = 0
 EXIT_FATAL = 1
@@ -178,8 +255,16 @@ def create_backup() -> str:
 def backup_file(filepath: str) -> None:
     if dry_run or backup_dir is None:
         return
-    # Use relpath from / so projects outside $HOME don't escape the backup dir
-    rel = os.path.relpath(os.path.abspath(filepath), "/")
+    abspath = os.path.abspath(filepath)
+    if IS_WINDOWS:
+        # Strip the colon from the drive (C: -> C) so the backup tree is a
+        # valid relative path. relpath(..., "/") doesn't work across drives.
+        drive, tail = os.path.splitdrive(abspath)
+        rel = drive.rstrip(":") + tail
+        rel = rel.lstrip("\\").lstrip("/")
+    else:
+        # Use relpath from / so projects outside $HOME don't escape the backup dir
+        rel = os.path.relpath(abspath, "/")
     dest = os.path.join(backup_dir, rel)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     shutil.copy2(filepath, dest)
@@ -262,7 +347,9 @@ def atomic_write(
             shutil.copystat(filepath, tmp)  # preserve permissions/timestamps
         except OSError:
             pass  # non-fatal: timestamps/permissions are nice-to-have
-        os.rename(tmp, filepath)
+        # os.replace is atomic on both posix and Windows; os.rename on Windows
+        # would fail if the destination already exists.
+        os.replace(tmp, filepath)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -320,6 +407,11 @@ def path_pattern(
     encoded first" ordering rule worked around.
     """
     mapping = {new_path: new_path, new_encoded: new_encoded}
+    if IS_WINDOWS and "\\" in old_path:
+        # JSON/JSONL files store each backslash doubled, so the raw path misses
+        # every reference inside them. Map the JSON-escaped forms too.
+        mapping[json_string_content(new_path)] = json_string_content(new_path)
+        mapping[json_string_content(old_path)] = json_string_content(new_path)
     mapping[old_path] = new_path
     mapping[old_encoded] = new_encoded
     pattern = re.compile("|".join(re.escape(k) for k in sorted(mapping, key=len, reverse=True)))
@@ -470,15 +562,16 @@ def validate_json(filepath: str) -> bool:
 
 
 # ── Encoding (must match Claude Code's internal scheme) ───────────────
+# POSIX: /, ., _, - all collapse to -.
+# Windows: in addition, : (drive separator) and \ (path separator) collapse to -.
+_ENCODE_CHARS_POSIX = frozenset(("/", ".", "_", "-"))
+_ENCODE_CHARS_WINDOWS = frozenset(("/", "\\", ":", ".", "_", "-"))
+
+
 def encode_path(path: str) -> str:
-    """Encode a path the same way Claude Code does: replace /._- with -"""
-    result = ""
-    for ch in path:
-        if ch in ("/", ".", "_", "-"):
-            result += "-"
-        else:
-            result += ch
-    return result
+    """Encode a path the same way Claude Code does."""
+    encode_chars = _ENCODE_CHARS_WINDOWS if IS_WINDOWS else _ENCODE_CHARS_POSIX
+    return "".join("-" if ch in encode_chars else ch for ch in path)
 
 
 # ── Active session detection ──────────────────────────────────────────
@@ -494,24 +587,17 @@ def check_active_sessions(old_path: str, force: bool) -> list[dict[str, object]]
             continue
         fpath = os.path.join(sessions_dir, fname)
         try:
-            with open(fpath, "r") as f:
+            with open(fpath, "r", encoding="utf-8") as f:
                 data = json.load(f)
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
             continue
 
         cwd = data.get("cwd", "")
         pid = data.get("pid")
-        if not (cwd == old_path or cwd.startswith(old_path + "/")):
+        if not is_path_under(cwd, old_path):
             continue
 
-        # Check if PID is alive
-        alive = False
-        if pid is not None:
-            try:
-                os.kill(pid, 0)
-                alive = True
-            except (ProcessLookupError, PermissionError):
-                pass
+        alive = pid_alive(pid)
 
         if alive:
             session_info = {
@@ -703,9 +789,9 @@ def auto_detect_old_path(new_path: str) -> str | None:
     claude_json_check = os.path.expanduser("~/.claude.json")
     if os.path.isfile(claude_json_check):
         try:
-            with open(claude_json_check, "r") as f:
+            with open(claude_json_check, "r", encoding="utf-8") as f:
                 cj_projects = json.load(f).get("projects", {})
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
             pass
 
     for dirname in os.listdir(projects_dir):
@@ -715,12 +801,23 @@ def auto_detect_old_path(new_path: str) -> str | None:
         if dirname == new_encoded:
             continue  # that's the new path's dir, skip
 
-        # Check if it's orphaned. Encoding is lossy (/._- all become -),
-        # so we check multiple decode guesses. If ANY guess exists, it's not orphaned.
-        base = dirname[1:]  # strip leading -
-        guesses = [
-            "/" + base.replace("-", "/"),  # all - -> /
-        ]
+        # Check if it's orphaned. Encoding is lossy (separators and . _ - all
+        # become -), so we generate plausible decoded forms; if ANY decoded form
+        # is a real directory, the encoded entry is still in use.
+        guesses: list[str] = []
+        if IS_WINDOWS:
+            # Typical Windows encoded form: drive letter + "--" + rest, since
+            # ":" and "\" both collapse to "-". E.g. "C--Users-foo" comes from
+            # "C:\Users\foo". Try both \ and / as the inferred separator.
+            if len(dirname) >= 3 and dirname[1:3] == "--":
+                drive = dirname[0]
+                rest = dirname[3:]
+                guesses.append(drive + ":\\" + rest.replace("-", "\\"))
+                guesses.append(drive + ":/" + rest.replace("-", "/"))
+        else:
+            base = dirname[1:]  # strip leading -
+            guesses.append("/" + base.replace("-", "/"))
+
         is_orphaned = True
         for guess in guesses:
             if os.path.isdir(guess):
@@ -741,7 +838,7 @@ def auto_detect_old_path(new_path: str) -> str | None:
         if new_basename.lower() in dirname.lower():
             score += 3
         # Check if it shares path components
-        new_parts = set(new_path.strip("/").split("/"))
+        new_parts = set(x for x in path_segments(new_path) if x)
         dir_parts = set(dirname.strip("-").split("-"))
         overlap = len(new_parts & dir_parts)
         score += overlap
@@ -761,7 +858,7 @@ def auto_detect_old_path(new_path: str) -> str | None:
         history = os.path.expanduser("~/.claude/history.jsonl")
         if os.path.isfile(history):
             try:
-                with open(history, "r") as f:
+                with open(history, "r", encoding="utf-8", errors="surrogateescape") as f:
                     for line in f:
                         line = line.strip()
                         if not line:
@@ -811,7 +908,7 @@ def check_encoding_collision(
     history = os.path.expanduser("~/.claude/history.jsonl")
     if os.path.isfile(history):
         try:
-            with open(history, "r") as f:
+            with open(history, "r", encoding="utf-8", errors="surrogateescape") as f:
                 for line in f:
                     line = line.strip()
                     if not line:
@@ -1396,11 +1493,22 @@ def migrate_layer6_claude_json(
 
     # Path-boundary-aware replacement for JSON values: only replace old_path when
     # followed by / (subpath), " (end of JSON string), or end of string. This
-    # prevents /app from corrupting /app-staging.
-    path_pattern = re.compile(re.escape(old_path) + r'(?=[/"]|$)')
+    # prevents /app from corrupting /app-staging. The regex runs on json.dumps()
+    # output, where backslashes are doubled, so pattern and replacement are both
+    # the JSON-escaped forms. On Windows a JSON-escaped backslash (two chars)
+    # is also a legal boundary.
+    old_in_json = json_string_content(old_path)
+    new_in_json = json_string_content(new_path)
+    boundary = r'(?=["/]|\\\\|$)' if IS_WINDOWS else r'(?=["/]|$)'
+    path_pattern = re.compile(re.escape(old_in_json) + boundary)
+
+    def _sub_path(_m: "re.Match[str]", r: str = new_in_json) -> str:
+        return r
 
     if inject:
-        return _layer6_inject(old_path, new_path, src_claude_json, dst_claude_json, path_pattern)
+        return _layer6_inject(
+            old_path, new_path, src_claude_json, dst_claude_json, path_pattern, _sub_path
+        )
 
     claude_json = dst_claude_json
     if not os.path.isfile(claude_json):
@@ -1408,9 +1516,9 @@ def migrate_layer6_claude_json(
         return True
 
     try:
-        with open(claude_json, "r") as f:
+        with open(claude_json, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
         err(f"Cannot read .claude.json: {e}")
         return False
 
@@ -1420,7 +1528,7 @@ def migrate_layer6_claude_json(
     # Rename exact key and rewrite paths in values
     if old_path in projects:
         val_str = json.dumps(projects.pop(old_path))
-        val_str = path_pattern.sub(lambda m: new_path, val_str)
+        val_str = path_pattern.sub(_sub_path, val_str)
         projects[new_path] = json.loads(val_str)
         changed = True
 
@@ -1429,7 +1537,7 @@ def migrate_layer6_claude_json(
         if key != old_path and repoints(key, old_path):
             new_key = new_path + key[len(old_path) :]
             val_str = json.dumps(projects.pop(key))
-            val_str = path_pattern.sub(lambda m: new_path, val_str)
+            val_str = path_pattern.sub(_sub_path, val_str)
             projects[new_key] = json.loads(val_str)
             changed = True
 
@@ -1459,6 +1567,7 @@ def _layer6_inject(
     src_claude_json: str,
     dst_claude_json: str,
     path_pattern: re.Pattern[str],
+    sub_path: Callable[["re.Match[str]"], str],
 ) -> bool:
     """Cross-account branch of Layer 6: inject the source project entry into dst."""
     if not os.path.isfile(src_claude_json):
@@ -1498,7 +1607,7 @@ def _layer6_inject(
     for new_key, val in entries:
         if new_key in dst_projects:
             log(f"  Overwriting existing destination key {new_key}")
-        val_str = path_pattern.sub(lambda m: new_path, json.dumps(val))
+        val_str = path_pattern.sub(sub_path, json.dumps(val))
         dst_projects[new_key] = json.loads(val_str)
     dst_data["projects"] = dst_projects
 
@@ -1573,26 +1682,18 @@ def migrate_layer9_sessions(old_path: str, new_path: str) -> bool:
             continue
         fpath = os.path.join(sessions_dir, fname)
         try:
-            with open(fpath, "r") as f:
+            with open(fpath, "r", encoding="utf-8") as f:
                 data = json.load(f)
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
             continue
 
         cwd = data.get("cwd", "")
         if not repoints(cwd, old_path):
             continue
 
-        # Check if PID is dead (only update stale sessions)
+        # Skip live sessions; only update stale ones.
         pid = data.get("pid")
-        alive = False
-        if pid is not None:
-            try:
-                os.kill(pid, 0)
-                alive = True
-            except (ProcessLookupError, PermissionError):
-                pass
-
-        if alive:
+        if pid_alive(pid):
             log(f"  Skipping {fname} (session still active, pid={pid})")
             continue
 
@@ -1688,6 +1789,12 @@ def verify_descendant_dirs(claude_dir: str) -> None:
 def verify_no_residual(old_path: str, new_path: str, old_encoded: str, new_encoded: str) -> None:
     """Check modified files for any remaining old path references."""
     log("Verification: checking for residual old paths...")
+    needles = [(old_path, new_path), (old_encoded, new_encoded)]
+    if IS_WINDOWS and "\\" in old_path:
+        # Also check the JSON-escaped form (the dominant on-disk form for
+        # backslash-bearing paths inside JSON/JSONL).
+        needles.append((json_string_content(old_path), json_string_content(new_path)))
+
     residual_count = 0
     for fpath in modified_files:
         if not os.path.isfile(fpath):
@@ -1695,7 +1802,7 @@ def verify_no_residual(old_path: str, new_path: str, old_encoded: str, new_encod
         try:
             with open(fpath, "r", encoding="utf-8", errors="surrogateescape") as f:
                 content = f.read()
-            for needle, replacement in ((old_path, new_path), (old_encoded, new_encoded)):
+            for needle, replacement in needles:
                 hits = content.count(needle)
                 # Subtract occurrences that are part of the replacement string
                 # (e.g., /home/user/app inside /home/user/app-v2)
@@ -1847,11 +1954,10 @@ def main() -> None:
     else:
         die("Expected 1 or 2 path arguments")
 
-    # Guard against catastrophically short paths — replacing "/" would
-    # corrupt every forward slash in every file.
+    # Guard against catastrophically short paths — replacing "/" or "\" would
+    # corrupt every separator in every file.
     for label, p in [("Old", old_path), ("New", new_path)]:
-        parts = [x for x in p.split("/") if x]
-        if len(parts) < 2:
+        if len(path_segments(p)) < 2:
             die(f"{label} path too short to be a project directory: {p}")
 
     if old_path == new_path:
@@ -1862,12 +1968,12 @@ def main() -> None:
 
     # Guard against ancestor/descendant moves — str.replace would corrupt
     # entries that already reference the longer path (double-suffix bug).
-    if new_path.startswith(old_path + "/"):
+    if is_strictly_under(new_path, old_path):
         die(
             f"New path is inside old path ({new_path} ⊂ {old_path}). "
             f"Ancestor-to-descendant moves are not supported."
         )
-    if old_path.startswith(new_path + "/"):
+    if is_strictly_under(old_path, new_path):
         die(
             f"Old path is inside new path ({old_path} ⊂ {new_path}). "
             f"Descendant-to-ancestor moves are not supported."
@@ -1960,18 +2066,18 @@ def main() -> None:
     claude_json_path = os.path.expanduser("~/.claude.json")
     if os.path.isfile(claude_json_path):
         try:
-            with open(claude_json_path, "r") as f:
+            with open(claude_json_path, "r", encoding="utf-8") as f:
                 cj = json.load(f)
             for key in cj.get("projects", {}):
-                if key != old_path and key.startswith(old_path + "/"):
-                    # Sub-project — this is expected and handled correctly
+                if key == old_path or is_strictly_under(key, old_path):
+                    # Same project or sub-project — handled correctly.
                     pass
-                elif key != old_path and key.startswith(old_path):
+                elif key.startswith(old_path):
                     warn(
                         f"Sibling project '{key}' shares prefix with old path '{old_path}'. "
                         f"Layer 6 value rewriting may affect it — verify after migration."
                     )
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
             pass
 
     # ── Active session check ──────────────────────────────────────────
