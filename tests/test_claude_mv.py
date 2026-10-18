@@ -1245,3 +1245,60 @@ class TestDescendants:
             assert any("collision" in e.lower() for e in json.loads(r.stdout)["errors"])
             assert _snapshot(f["home"]) == before
 
+
+class TestRewriteIdempotent:
+    """rewrite_paths_in_file must never rewrite an old path that is really the start
+    of a new one. When new_path extends old_path (app -> app-renamed) every new path
+    contains the old one, and two blind str.replace passes turned a re-run — or a
+    deep merge into a dir that already held new-path transcripts — into
+    app-renamed-renamed."""
+
+    def _home(self, tmp: str, old_name: str, new_name: str):
+        home = os.path.realpath(os.path.join(tmp, "home"))
+        old = os.path.join(home, "work", old_name)
+        new = os.path.join(home, "work", new_name)
+        os.makedirs(new)
+        _write_lines(
+            os.path.join(home, ".claude", "projects", _encode(old), "s.jsonl"),
+            _transcript_lines(old, "s1")
+            + [json.dumps({"memory": f"{home}/.claude/projects/{_encode(old)}/memory/m.md"})],
+        )
+        return home, old, new
+
+    def _transcript(self, home: str, new: str) -> str:
+        return _read(os.path.join(home, ".claude", "projects", _encode(new), "s.jsonl"))
+
+    @pytest.mark.parametrize(
+        ("old_name", "new_name"),
+        [
+            ("app", "app-renamed"),  # new extends old: literal and encoded
+            ("app-renamed", "app"),  # old extends new
+            ("x", "y-x"),  # old_encoded inside new_path (the ordering case)
+        ],
+    )
+    def test_second_run_changes_nothing(self, old_name, new_name):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, old, new = self._home(tmp, old_name, new_name)
+            r = run_in_home(home, old, new, "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            after_first = self._transcript(home, new)
+            assert new + "/README.md" in after_first
+            assert _encode(new) + "/memory" in after_first
+            assert new_name + "-" + new_name.split("-")[-1] not in after_first
+
+            r = run_in_home(home, old, new, "--json")
+            assert self._transcript(home, new) == after_first
+            assert r.returncode == 2, r.stdout + r.stderr  # EXIT_NOOP
+
+    def test_merge_keeps_existing_new_path_transcripts(self):
+        # A session already started at the new path before claude-mv ran: its
+        # transcript is deep-merged into and must not be rewritten.
+        with tempfile.TemporaryDirectory() as tmp:
+            home, old, new = self._home(tmp, "app", "app-renamed")
+            already = os.path.join(home, ".claude", "projects", _encode(new), "new.jsonl")
+            _write_lines(already, _transcript_lines(new, "s2"))
+            before = _read(already)
+            r = run_in_home(home, old, new, "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            assert _read(already) == before
+            assert new + "/README.md" in self._transcript(home, new)

@@ -41,6 +41,19 @@ All notable changes to claude-mv are documented here. This project adheres to
   `newPaths`) and `descendantsSkipped` (`encoded`, `reason`: `unrelated` /
   `shared` / `unconfirmed`, `paths`). The human report lists them too.
 
+### Fixed
+
+- **Re-running, or migrating onto a directory that already has sessions, no
+  longer doubles the new suffix.** When the new path extends the old one
+  (`app` → `app-renamed`), every new path contains the old one. Layers 2-4, 7
+  and 8 rewrote with two sequential `str.replace` calls, so a second run (or a
+  Layer 1 deep merge into a directory already holding new-path transcripts)
+  turned `app-renamed` into `app-renamed-renamed`, in both the literal and the
+  encoded form. `rewrite_paths_in_file` now makes one regex pass over all four
+  forms, longest first, with the new forms mapped to themselves, so an old path
+  that is really the start of a new one is left alone. The single pass also
+  replaces the "replace the encoded form first" ordering rule.
+
 ## [0.9.0]
 
 ### Added

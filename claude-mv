@@ -303,15 +303,39 @@ def replace_in_file(filepath: str, old: str, new: str) -> int:
     return count
 
 
+def path_pattern(
+    old_path: str, new_path: str, old_encoded: str, new_encoded: str
+) -> tuple[re.Pattern[str], dict[str, str]]:
+    """One regex over all four path forms, longest first, new forms mapped to themselves.
+
+    An old path that is really the start of a new one is therefore never rewritten:
+    when new_path extends old_path (app -> app-renamed) every new path contains the
+    old one, and sequential str.replace calls turned a re-run, or a deep merge into a
+    dir already holding new-path transcripts, into app-renamed-renamed. A single
+    pass also never rescans text it just inserted, which is what the old "replace
+    encoded first" ordering rule worked around.
+    """
+    mapping = {new_path: new_path, new_encoded: new_encoded}
+    mapping[old_path] = new_path
+    mapping[old_encoded] = new_encoded
+    pattern = re.compile("|".join(re.escape(k) for k in sorted(mapping, key=len, reverse=True)))
+    return pattern, mapping
+
+
+def count_paths(
+    text: str, old_path: str, new_path: str, old_encoded: str, new_encoded: str
+) -> int:
+    """How many old-path references replace_paths would rewrite in text."""
+    pattern, mapping = path_pattern(old_path, new_path, old_encoded, new_encoded)
+    return sum(1 for m in pattern.finditer(text) if mapping[m.group(0)] != m.group(0))
+
+
 def replace_paths(
     text: str, old_path: str, new_path: str, old_encoded: str, new_encoded: str
 ) -> str:
-    """Replace both the literal and the encoded old path in text."""
-    # Order matters: if new_path contains old_encoded, we must replace
-    # encoded first to avoid corrupting the freshly-inserted new_path.
-    if old_encoded in new_path:
-        return text.replace(old_encoded, new_encoded).replace(old_path, new_path)
-    return text.replace(old_path, new_path).replace(old_encoded, new_encoded)
+    """Replace both the literal and the encoded old path in text, idempotently."""
+    pattern, mapping = path_pattern(old_path, new_path, old_encoded, new_encoded)
+    return pattern.sub(lambda m: mapping[m.group(0)], text)
 
 
 def write_rewrite(filepath: str, content: str, new_content: str, refs: int) -> bool:
@@ -355,7 +379,7 @@ def rewrite_paths_in_file(
     if content is None:
         return 0
 
-    total = content.count(old_path) + content.count(old_encoded)
+    total = count_paths(content, old_path, new_path, old_encoded, new_encoded)
     if total == 0:
         return 0
 
@@ -394,7 +418,7 @@ def rewrite_memory_file(
         (old_encoded, new_path),
     )
     for n, line in enumerate(content.split("\n"), start=1):
-        refs = line.count(old_path) + line.count(old_encoded)
+        refs = count_paths(line, old_path, new_path, old_encoded, new_encoded)
         if refs == 0:
             out.append(line)
             continue
