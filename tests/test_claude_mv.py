@@ -834,3 +834,414 @@ class TestMemoryRelationshipLines:
             assert r.returncode == 0, r.stdout + r.stderr
             assert f"- The corpus lives at {old}/corpus." in r.stderr
             assert f"+ The corpus lives at {new}/corpus." in r.stderr
+
+# ── Descendant project dirs (worktrees) ──────────────────────────────
+
+
+WORKTREES = [
+    "fix-login-redirect-3a9c1e",
+    "refactor-audio-engine-7d2b40",
+    "add-dark-mode-5e8f13",
+    "update-dependencies-b41c02",
+]
+
+
+def _dead_pid() -> int:
+    """A pid that just exited, so Layer 9 treats its session file as stale."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return proc.pid
+
+
+def _transcript_lines(cwd: str, session_id: str) -> list[str]:
+    return [
+        json.dumps(
+            {
+                "type": "user",
+                "cwd": cwd,
+                "sessionId": session_id,
+                "gitBranch": "main",
+                "message": {"role": "user", "content": "look at the README"},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "cwd": cwd,
+                "sessionId": session_id,
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "name": "Read",
+                            "input": {"file_path": cwd + "/README.md"},
+                        }
+                    ],
+                },
+            }
+        ),
+    ]
+
+
+def _write_lines(path: str, lines: list[str]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def _read(path: str) -> str:
+    with open(path) as f:
+        return f.read()
+
+
+def _snapshot(root: str) -> dict[str, str]:
+    """Every file under root (relative path -> content), plus dir names."""
+    out: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for d in dirnames:
+            out[os.path.relpath(os.path.join(dirpath, d), root) + "/"] = ""
+        for fn in filenames:
+            full = os.path.join(dirpath, fn)
+            out[os.path.relpath(full, root)] = _read(full)
+    return out
+
+
+class TestDescendants:
+    """Project dirs for paths UNDER the moved project (git worktrees) move with it.
+
+    Layers 5/6/9 repoint descendant entries by prefix; without this, layers 1-4
+    left the descendants' transcript dirs behind under their old encoded names.
+    """
+
+    def _build(self, tmp: str, new_name: str = "WOODSHED", create_worktrees: bool = True):
+        home = os.path.realpath(os.path.join(tmp, "home"))
+        claude = os.path.join(home, ".claude")
+        projects = os.path.join(claude, "projects")
+        old = os.path.join(home, "WOODSHED")
+        new = os.path.join(home, "MOVED", new_name)
+        sibling = os.path.join(home, "WOODSHED-old")
+        wts = [os.path.join(old, ".claude", "worktrees", w) for w in WORKTREES]
+
+        os.makedirs(new)  # the main move has happened
+        if create_worktrees:
+            for w in WORKTREES:
+                os.makedirs(os.path.join(new, ".claude", "worktrees", w))
+
+        _write_lines(
+            os.path.join(projects, _encode(old), "main-session.jsonl"),
+            _transcript_lines(old, "s-main"),
+        )
+        _write_lines(
+            os.path.join(projects, _encode(old), "memory", "MEMORY.md"),
+            [f"- see {old}/README.md"],
+        )
+        for i, wt in enumerate(wts):
+            _write_lines(
+                os.path.join(projects, _encode(wt), f"wt{i}.jsonl"),
+                _transcript_lines(wt, f"s-wt{i}"),
+            )
+        # A subagent transcript in one worktree dir, nested like Claude Code's.
+        _write_lines(
+            os.path.join(projects, _encode(wts[0]), "wt0", "subagents", "agent-a.jsonl"),
+            _transcript_lines(wts[0], "s-wt0"),
+        )
+        # The sibling shares the encoded prefix but is a different project.
+        _write_lines(
+            os.path.join(projects, _encode(sibling), "sib.jsonl"),
+            _transcript_lines(sibling, "s-sib"),
+        )
+
+        _write_lines(
+            os.path.join(claude, "history.jsonl"),
+            [json.dumps({"project": p, "display": "hi"}) for p in [old, *wts, sibling]],
+        )
+        with open(os.path.join(home, ".claude.json"), "w") as f:
+            json.dump(
+                {"projects": {p: {"allowedTools": [], "root": p} for p in [old, *wts, sibling]}},
+                f,
+            )
+        os.makedirs(os.path.join(claude, "sessions"))
+        pid = _dead_pid()
+        for i, wt in enumerate(wts):
+            with open(os.path.join(claude, "sessions", f"{i}.json"), "w") as fh:
+                json.dump({"pid": pid, "sessionId": f"s-wt{i}", "cwd": wt}, fh)
+
+        return {
+            "home": home,
+            "projects": projects,
+            "old": old,
+            "new": new,
+            "sibling": sibling,
+            "wts": wts,
+            "new_wts": [new + wt[len(old) :] for wt in wts],
+        }
+
+    # ── the main property ────────────────────────────────────────────
+
+    def test_worktree_dirs_renamed_and_rewritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            r = run_in_home(f["home"], f["old"], f["new"], "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            data = json.loads(r.stdout)
+
+            assert len(data["descendants"]) == len(WORKTREES)
+            for i, (wt, new_wt) in enumerate(zip(f["wts"], f["new_wts"], strict=True)):
+                assert not os.path.exists(os.path.join(f["projects"], _encode(wt)))
+                new_dir = os.path.join(f["projects"], _encode(new_wt))
+                body = _read(os.path.join(new_dir, f"wt{i}.jsonl"))
+                lines = [json.loads(line) for line in body.splitlines()]
+                assert lines[0]["cwd"] == new_wt
+                assert lines[1]["message"]["content"][0]["input"]["file_path"] == (
+                    new_wt + "/README.md"
+                )
+                assert f["old"] + "/" not in body
+            # Nested subagent transcript rewritten too.
+            sub = os.path.join(
+                f["projects"], _encode(f["new_wts"][0]), "wt0", "subagents", "agent-a.jsonl"
+            )
+            assert f["new_wts"][0] in _read(sub)
+            # Main project still migrates exactly as before.
+            assert os.path.isfile(
+                os.path.join(f["projects"], _encode(f["new"]), "main-session.jsonl")
+            )
+            # (The file rescan's "Residual" hits here come from the WOODSHED-old
+            # sibling's paths containing the old path — pre-existing behaviour.)
+            assert not any("descendant project dir still present" in w for w in data["warnings"])
+
+    def test_missing_worktree_dirs_still_migrate(self):
+        # The worktrees were deleted before the move: only the main new path exists.
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp, create_worktrees=False)
+            for new_wt in f["new_wts"]:
+                assert not os.path.exists(new_wt)
+            r = run_in_home(f["home"], f["old"], f["new"], "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            assert len(json.loads(r.stdout)["descendants"]) == len(WORKTREES)
+            for wt, new_wt in zip(f["wts"], f["new_wts"], strict=True):
+                assert not os.path.exists(os.path.join(f["projects"], _encode(wt)))
+                assert os.path.isdir(os.path.join(f["projects"], _encode(new_wt)))
+
+    def test_sibling_with_shared_prefix_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            sib_dir = os.path.join(f["projects"], _encode(f["sibling"]))
+            before = _snapshot(sib_dir)
+            r = run_in_home(f["home"], f["old"], f["new"], "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            data = json.loads(r.stdout)
+            assert _snapshot(sib_dir) == before
+            skipped = {s["encoded"]: s for s in data["descendantsSkipped"]}
+            assert skipped[_encode(f["sibling"])]["reason"] == "unrelated"
+            assert f["sibling"] not in str(data["descendants"])
+            # The sibling's history and .claude.json entries keep their path.
+            assert f["sibling"] in _read(os.path.join(f["home"], ".claude", "history.jsonl"))
+            with open(os.path.join(f["home"], ".claude.json")) as fh:
+                assert f["sibling"] in json.load(fh)["projects"]
+
+    def test_unconfirmable_dir_skipped_with_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            # Shares the prefix, but nothing names its real path.
+            mystery = os.path.join(f["projects"], _encode(f["old"]) + "-mystery")
+            _write_lines(os.path.join(mystery, "x.jsonl"), [json.dumps({"type": "summary"})])
+            before = _snapshot(mystery)
+            r = run_in_home(f["home"], f["old"], f["new"], "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            data = json.loads(r.stdout)
+            assert _snapshot(mystery) == before
+            assert any(os.path.basename(mystery) in w for w in data["warnings"])
+            skipped = {s["encoded"]: s["reason"] for s in data["descendantsSkipped"]}
+            assert skipped[os.path.basename(mystery)] == "unconfirmed"
+
+    def test_dir_shared_with_a_sibling_skipped_with_warning(self):
+        # <old>/old and <old>-old encode alike; one dir holding both can't be moved.
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            sib_dir = os.path.join(f["projects"], _encode(f["sibling"]))
+            _write_lines(
+                os.path.join(sib_dir, "inner.jsonl"),
+                _transcript_lines(os.path.join(f["old"], "old"), "s-inner"),
+            )
+            before = _snapshot(sib_dir)
+            r = run_in_home(f["home"], f["old"], f["new"], "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            data = json.loads(r.stdout)
+            assert _snapshot(sib_dir) == before
+            skipped = {s["encoded"]: s["reason"] for s in data["descendantsSkipped"]}
+            assert skipped[_encode(f["sibling"])] == "shared"
+            assert any("both under" in w for w in data["warnings"])
+
+    def test_dry_run_lists_descendants_and_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            before = _snapshot(f["home"])
+            r = run_in_home(f["home"], f["old"], f["new"], "--dry-run", "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            data = json.loads(r.stdout)
+            assert _snapshot(f["home"]) == before
+            assert data["dryRun"] is True
+            listed = {d["oldEncoded"]: d for d in data["descendants"]}
+            for wt, new_wt in zip(f["wts"], f["new_wts"], strict=True):
+                assert listed[_encode(wt)]["newEncoded"] == _encode(new_wt)
+                assert listed[_encode(wt)]["oldPaths"] == [wt]
+                assert listed[_encode(wt)]["newPaths"] == [new_wt]
+            renames = [c for c in data["changes"] if c["layer"] == 1]
+            assert len(renames) == 1 + len(WORKTREES)
+            # Layer 2 preview counts the descendant transcripts' refs too.
+            l2_files = {
+                os.path.basename(str(c["file"])) for c in data["changes"] if c["layer"] == 2
+            }
+            assert {f"wt{i}.jsonl" for i in range(len(WORKTREES))} <= l2_files
+
+    def test_dry_run_human_report_lists_descendants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            r = run_in_home(f["home"], f["old"], f["new"], "--dry-run")
+            assert r.returncode == 0, r.stderr
+            assert f"Descendant project dirs (would migrate): {len(WORKTREES)}" in r.stderr
+            for wt in f["wts"]:
+                assert _encode(wt) in r.stderr
+
+    def test_no_descendants_restores_old_behaviour(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            r = run_in_home(f["home"], f["old"], f["new"], "--no-descendants", "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            data = json.loads(r.stdout)
+            assert data["descendants"] == []
+            assert data["descendantsSkipped"] == []
+            for wt in f["wts"]:
+                assert os.path.isdir(os.path.join(f["projects"], _encode(wt)))
+            assert [c for c in data["changes"] if c["layer"] == 1] == [
+                c
+                for c in data["changes"]
+                if c["layer"] == 1 and _encode(f["old"]) in c["description"]
+            ]
+
+    def test_existing_target_dir_is_deep_merged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            target = os.path.join(f["projects"], _encode(f["new_wts"][1]))
+            _write_lines(
+                os.path.join(target, "already-there.jsonl"),
+                _transcript_lines(f["new_wts"][1], "s-x"),
+            )
+            r = run_in_home(f["home"], f["old"], f["new"], "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            data = json.loads(r.stdout)
+            assert os.path.isfile(os.path.join(target, "already-there.jsonl"))
+            assert f["new_wts"][1] in _read(os.path.join(target, "wt1.jsonl"))
+            assert not os.path.exists(os.path.join(f["projects"], _encode(f["wts"][1])))
+            assert any(
+                "Deep-merged" in str(c["description"]) and c["layer"] == 1 for c in data["changes"]
+            )
+
+    def test_copy_leaves_source_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            before = {wt: _snapshot(os.path.join(f["projects"], _encode(wt))) for wt in f["wts"]}
+            r = run_in_home(f["home"], f["old"], f["new"], "--copy", "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            for i, (wt, new_wt) in enumerate(zip(f["wts"], f["new_wts"], strict=True)):
+                assert _snapshot(os.path.join(f["projects"], _encode(wt))) == before[wt]
+                copied = _read(os.path.join(f["projects"], _encode(new_wt), f"wt{i}.jsonl"))
+                assert new_wt in copied
+                assert wt not in copied
+
+    def test_rollback_restores_everything_on_later_failure(self):
+        # Corrupt .claude.json makes Layer 6 fail AFTER every project dir moved.
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            with open(os.path.join(f["home"], ".claude.json"), "w") as fh:
+                fh.write("{ not json")
+            before = _snapshot(f["home"])
+            r = run_in_home(f["home"], f["old"], f["new"], "--json")
+            assert r.returncode == 4, r.stdout + r.stderr  # EXIT_ROLLBACK
+            assert len(json.loads(r.stdout)["descendants"]) == len(WORKTREES)
+            assert _snapshot(f["home"]) == before
+
+    def test_copy_rollback_removes_every_copied_dir(self):
+        # copy_created_roots is a list: each descendant copy must be removed.
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            with open(os.path.join(f["home"], ".claude.json"), "w") as fh:
+                fh.write("{ not json")
+            before = _snapshot(f["home"])
+            r = run_in_home(f["home"], f["old"], f["new"], "--copy", "--json")
+            assert r.returncode == 4, r.stdout + r.stderr
+            assert _snapshot(f["home"]) == before
+
+    def test_history_claude_json_and_sessions_match_renamed_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            r = run_in_home(f["home"], f["old"], f["new"], "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            claude = os.path.join(f["home"], ".claude")
+
+            history = [
+                json.loads(line)["project"]
+                for line in _read(os.path.join(claude, "history.jsonl")).splitlines()
+            ]
+            with open(os.path.join(f["home"], ".claude.json")) as fh:
+                keys = set(json.load(fh)["projects"])
+            cwds = set()
+            for name in os.listdir(os.path.join(claude, "sessions")):
+                with open(os.path.join(claude, "sessions", name)) as fh:
+                    cwds.add(json.load(fh)["cwd"])
+
+            for wt, new_wt in zip(f["wts"], f["new_wts"], strict=True):
+                for found in (history, keys, cwds):
+                    assert new_wt in found
+                    assert wt not in found
+                # ...and each of them names a dir that now exists.
+                assert os.path.isdir(os.path.join(f["projects"], _encode(new_wt)))
+            # No project dir is left under a descendant's old encoded name.
+            leftovers = [
+                d
+                for d in os.listdir(f["projects"])
+                if d.startswith(_encode(f["old"]) + "-") and d != _encode(f["sibling"])
+            ]
+            assert leftovers == []
+
+    def test_new_name_extending_old_name(self):
+        # WOODSHED -> WOODSHED-v2 in the same parent: the main target dir shares the
+        # old prefix and must never be treated as a descendant.
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            new = f["old"] + "-v2"
+            os.makedirs(new)
+            target = os.path.join(f["projects"], _encode(new))
+            _write_lines(os.path.join(target, "pre.jsonl"), _transcript_lines(new, "s-pre"))
+            r = run_in_home(f["home"], f["old"], new, "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            data = json.loads(r.stdout)
+            reasons = {s["encoded"]: s["reason"] for s in data["descendantsSkipped"]}
+            assert reasons.get(_encode(new), "unrelated") == "unrelated"
+            assert not any(_encode(new) in w for w in data["warnings"])
+            assert _encode(new) not in {d["oldEncoded"] for d in data["descendants"]}
+            assert os.path.isfile(os.path.join(target, "pre.jsonl"))
+            assert len(data["descendants"]) == len(WORKTREES)
+            for wt in f["wts"]:
+                assert os.path.isdir(
+                    os.path.join(f["projects"], _encode(new + wt[len(f["old"]) :]))
+                )
+
+    def test_target_that_is_another_source_aborts(self):
+        # A real descendant <old>/v2 encodes exactly like the main target <old>-v2.
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            inner = os.path.join(f["old"], "v2")
+            _write_lines(
+                os.path.join(f["projects"], _encode(inner), "i.jsonl"),
+                _transcript_lines(inner, "s-i"),
+            )
+            new = f["old"] + "-v2"
+            os.makedirs(new)
+            before = _snapshot(f["home"])
+            r = run_in_home(f["home"], f["old"], new, "--json")
+            assert r.returncode == 1, r.stdout + r.stderr
+            assert any("collision" in e.lower() for e in json.loads(r.stdout)["errors"])
+            assert _snapshot(f["home"]) == before
+

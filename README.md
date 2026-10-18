@@ -82,6 +82,29 @@ claude-mv updates all 9 layers of Claude Code's path-dependent state:
 8. **Project settings** -- path refs in `.claude/settings.json` and `.claude/settings.local.json`
 9. **Session tracking** -- stale `cwd` in `~/.claude/sessions/*.json`
 
+### Descendant project directories (worktrees)
+
+Paths *under* the project get their own `~/.claude/projects/<encoded>/`
+directories. The common case is git worktrees, e.g.
+`~/projects/myapp/.claude/worktrees/<name>`. claude-mv runs layers 1-4 for each of
+them too, so their sessions move with the project instead of being orphaned. This
+works even if the worktree has since been deleted from disk.
+
+The directory-name encoding is lossy (`/`, `.`, `_` and `-` all become `-`), so a
+sibling such as `~/projects/myapp-old` shares the encoded prefix. A directory is
+only migrated once its real path is confirmed to lie under the old path, from the
+`cwd` fields in its transcripts, a `~/.claude.json` project key or a
+`history.jsonl` entry. A directory that can't be confirmed, or that holds sessions
+for both a descendant and an unrelated path, is left in place with a warning. A
+sibling project is left alone. `--dry-run` lists every descendant it would move,
+and `--json` reports them under `descendants` and `descendantsSkipped`.
+
+To migrate only the project's own directory, as before, pass `--no-descendants`:
+
+```bash
+claude-mv ~/projects/myapp ~/work/myapp --no-descendants
+```
+
 ## Exit Codes
 
 | Code | Meaning |

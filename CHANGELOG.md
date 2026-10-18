@@ -14,6 +14,33 @@ All notable changes to claude-mv are documented here. This project adheres to
   `lines: [{line, before, after}]` in the `--json` change entry, `--dry-run`
   included.
 
+### Added
+
+- **Descendant project directories (git worktrees) are migrated.** Paths under the
+  moved project, such as `<project>/.claude/worktrees/<name>`, have their own
+  `~/.claude/projects/<encoded>/` directories. Layers 5, 6 and 9 already repointed
+  their `history.jsonl`, `~/.claude.json` and `sessions/` entries by path prefix,
+  but Layer 1 only renamed the project's own directory. So the descendants'
+  transcripts were orphaned under their old names, and the residual scan (which
+  only rescans files it rewrote) still reported "Clean". Layers 1-4 now also run
+  for every directory named `<old_encoded>-…` whose real path is *confirmed* to
+  lie under the old path. The evidence is transcript `cwd` fields, `~/.claude.json`
+  keys or `history.jsonl` projects, and a confirmed path must also encode exactly
+  to that directory name. Nothing is guessed from the name, which is lossy:
+  `/x/app-old` and `/x/app/old` encode alike. Unconfirmable directories, and
+  directories holding sessions for both a descendant and another path, are
+  skipped with a warning; sibling projects are left alone. Descendants need not
+  exist on disk. Each descendant gets the encoding-collision check, and a run
+  aborts before changing anything if a target name is another project's source
+  name in the same migration. Rollback covers descendants: copy mode tracks every
+  directory it creates (`copy_created_root` became a list). After a move, any
+  confirmed descendant directory still at its old name is reported as residual.
+- **`--no-descendants`** restores the previous behaviour (only the project's own
+  directory).
+- **`--json`** gains `descendants` (`oldEncoded`, `newEncoded`, `oldPaths`,
+  `newPaths`) and `descendantsSkipped` (`encoded`, `reason`: `unrelated` /
+  `shared` / `unconfirmed`, `paths`). The human report lists them too.
+
 ## [0.9.0]
 
 ### Added
