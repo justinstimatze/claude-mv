@@ -40,6 +40,9 @@ All notable changes to claude-mv are documented here. This project adheres to
 - **`--json`** gains `descendants` (`oldEncoded`, `newEncoded`, `oldPaths`,
   `newPaths`) and `descendantsSkipped` (`encoded`, `reason`: `unrelated` /
   `shared` / `unconfirmed`, `paths`). The human report lists them too.
+- **`scripts/manual-test.sh`**: an end-to-end check against a throwaway `HOME`
+  (dry run, real run, re-run, `--json`), with an opt-in read-only `--dry-run`
+  against the real `~/.claude`.
 
 ### Fixed
 
