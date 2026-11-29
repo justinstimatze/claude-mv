@@ -760,3 +760,77 @@ class TestBackslashSafety:
         replacement = r"new\1path"
         result = pattern.sub(lambda m: replacement, "old stuff")
         assert result == r"new\1path stuff"  # literal, not backreference
+
+
+# ── Layer 4: memory lines that describe a path relationship ─────────
+
+
+class TestMemoryRelationshipLines:
+    """A memory line holding both the old and the new path is about the two
+    paths ("<new> is a symlink to <old>"). Rewriting it collapses both halves
+    into one string, so it is left alone and named in a warning. Every other
+    line rewrites as before, and each rewritten line is reported."""
+
+    def _setup(self, tmp: str) -> tuple[str, str, str, str]:
+        home = os.path.join(tmp, "home")
+        old_path = os.path.realpath(os.path.join(home, "work", "town", "app"))
+        new_path = os.path.realpath(os.path.join(home, "work", "app"))
+        proj = os.path.join(home, ".claude", "projects", _encode(old_path))
+        os.makedirs(os.path.join(proj, "memory"))
+        os.makedirs(new_path)
+        with open(os.path.join(proj, "session.jsonl"), "w") as f:
+            f.write(json.dumps({"cwd": old_path}) + "\n")
+        mem = os.path.join(proj, "memory", "relationship.md")
+        with open(mem, "w") as f:
+            f.write(f"`{new_path}` is a symlink to `{old_path}`.\n")
+            f.write(f"The corpus lives at {old_path}/corpus.\n")
+            f.write(f"cp {old_path}/a {old_path}/b\n")
+            f.write(f"Transcripts moved from {_encode(old_path)} to {_encode(new_path)}.\n")
+        return home, old_path, new_path, mem
+
+    def _l4(self, data: dict) -> dict:
+        l4 = [c for c in data["changes"] if c["layer"] == 4]
+        assert len(l4) == 1, data["changes"]
+        return l4[0]
+
+    def test_relationship_line_kept_and_warned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, old, new, _ = self._setup(tmp)
+            r = run_in_home(home, old, new, "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            data = json.loads(r.stdout)
+            mem = os.path.join(home, ".claude", "projects", _encode(new), "memory", "relationship.md")
+            with open(mem) as f:
+                lines = f.read().splitlines()
+            assert lines[0] == f"`{new}` is a symlink to `{old}`."
+            assert lines[1] == f"The corpus lives at {new}/corpus."
+            assert lines[2] == f"cp {new}/a {new}/b"
+            assert lines[3] == f"Transcripts moved from {_encode(old)} to {_encode(new)}."
+            named = [w for w in data["warnings"] if "relationship.md:1" in w]
+            assert named, data["warnings"]
+            assert any("relationship.md:4" in w for w in data["warnings"]), data["warnings"]
+            got = self._l4(data)["lines"]
+            assert [e["line"] for e in got] == [2, 3]
+            assert got[0]["before"] == f"The corpus lives at {old}/corpus."
+            assert got[0]["after"] == f"The corpus lives at {new}/corpus."
+
+    def test_dry_run_reports_lines_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, old, new, mem = self._setup(tmp)
+            with open(mem) as f:
+                before = f.read()
+            r = run_in_home(home, old, new, "--dry-run", "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            data = json.loads(r.stdout)
+            with open(mem) as f:
+                assert f.read() == before
+            assert any("relationship.md:1" in w for w in data["warnings"]), data["warnings"]
+            assert [e["line"] for e in self._l4(data)["lines"]] == [2, 3]
+
+    def test_human_output_shows_changed_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, old, new, _ = self._setup(tmp)
+            r = run_in_home(home, old, new, "--dry-run")
+            assert r.returncode == 0, r.stdout + r.stderr
+            assert f"- The corpus lives at {old}/corpus." in r.stderr
+            assert f"+ The corpus lives at {new}/corpus." in r.stderr

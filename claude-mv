@@ -38,7 +38,7 @@ import traceback
 from collections.abc import Callable
 from pathlib import Path
 from types import FrameType
-from typing import NoReturn
+from typing import Any, NoReturn
 
 VERSION = "0.9.0"
 
@@ -109,9 +109,18 @@ def die(msg: str, code: int = EXIT_FATAL) -> NoReturn:
     sys.exit(code)
 
 
-def add_change(layer: int, file: str, description: str) -> None:
-    changes.append({"layer": layer, "file": file, "description": description})
+def add_change(
+    layer: int, file: str, description: str, lines: list[dict[str, Any]] | None = None
+) -> None:
+    entry: dict[str, Any] = {"layer": layer, "file": file, "description": description}
+    if lines is not None:
+        entry["lines"] = lines
+    changes.append(entry)
     log(f"  L{layer}: {description}")
+    for ln in lines or []:
+        log(f"    {os.path.basename(file)}:{ln['line']}")
+        log(f"      - {ln['before']}")
+        log(f"      + {ln['after']}")
 
 
 # ── Backup / Rollback ────────────────────────────────────────────────
@@ -251,49 +260,117 @@ def replace_in_file(filepath: str, old: str, new: str) -> int:
     return count
 
 
+def replace_paths(
+    text: str, old_path: str, new_path: str, old_encoded: str, new_encoded: str
+) -> str:
+    """Replace both the literal and the encoded old path in text."""
+    # Order matters: if new_path contains old_encoded, we must replace
+    # encoded first to avoid corrupting the freshly-inserted new_path.
+    if old_encoded in new_path:
+        return text.replace(old_encoded, new_encoded).replace(old_path, new_path)
+    return text.replace(old_path, new_path).replace(old_encoded, new_encoded)
+
+
+def write_rewrite(filepath: str, content: str, new_content: str, refs: int) -> bool:
+    """Back up, write and record one rewritten file. No-op on dry run."""
+    if dry_run:
+        return True
+    try:
+        backup_file(filepath)  # single backup of original content
+        atomic_write(filepath, new_content, encoding_errors="surrogateescape")
+    except OSError as e:
+        warn(f"Cannot write {filepath}: {e}")
+        return False
+    modified_files.append(filepath)
+    manifest.append(
+        {
+            "file": filepath,
+            "refs": refs,
+            "bytesBefore": len(content.encode("utf-8", "surrogateescape")),
+            "bytesAfter": len(new_content.encode("utf-8", "surrogateescape")),
+            "linesBefore": content.count("\n"),
+            "linesAfter": new_content.count("\n"),
+        }
+    )
+    return True
+
+
+def read_text(filepath: str) -> str | None:
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="surrogateescape") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        warn(f"Cannot read {filepath}: {e}")
+        return None
+
+
 def rewrite_paths_in_file(
     filepath: str, old_path: str, new_path: str, old_encoded: str, new_encoded: str
 ) -> int:
     """Replace both literal and encoded path forms atomically. Returns total count."""
-    try:
-        with open(filepath, "r", encoding="utf-8", errors="surrogateescape") as f:
-            content = f.read()
-    except (OSError, UnicodeDecodeError) as e:
-        warn(f"Cannot read {filepath}: {e}")
+    content = read_text(filepath)
+    if content is None:
         return 0
 
-    c1 = content.count(old_path)
-    c2 = content.count(old_encoded)
-    total = c1 + c2
+    total = content.count(old_path) + content.count(old_encoded)
     if total == 0:
         return 0
 
-    if not dry_run:
-        try:
-            backup_file(filepath)  # single backup of original content
-            # Order matters: if new_path contains old_encoded, we must replace
-            # encoded first to avoid corrupting the freshly-inserted new_path.
-            if old_encoded in new_path:
-                new_content = content.replace(old_encoded, new_encoded).replace(old_path, new_path)
-            else:
-                new_content = content.replace(old_path, new_path).replace(old_encoded, new_encoded)
-            atomic_write(filepath, new_content, encoding_errors="surrogateescape")
-            modified_files.append(filepath)
-            manifest.append(
-                {
-                    "file": filepath,
-                    "refs": total,
-                    "bytesBefore": len(content.encode("utf-8", "surrogateescape")),
-                    "bytesAfter": len(new_content.encode("utf-8", "surrogateescape")),
-                    "linesBefore": content.count("\n"),
-                    "linesAfter": new_content.count("\n"),
-                }
-            )
-        except OSError as e:
-            warn(f"Cannot write {filepath}: {e}")
-            return 0
-
+    new_content = replace_paths(content, old_path, new_path, old_encoded, new_encoded)
+    if not write_rewrite(filepath, content, new_content, total):
+        return 0
     return total
+
+
+def mentions_both(line: str, old: str, new: str) -> bool:
+    """True if line holds old and, outside every occurrence of old, new."""
+    return old in line and new in line.replace(old, "\0")
+
+
+def rewrite_memory_file(
+    filepath: str, old_path: str, new_path: str, old_encoded: str, new_encoded: str
+) -> tuple[int, list[dict[str, Any]]]:
+    """Rewrite a memory file line by line. Returns (refs, changed lines).
+
+    Memory is prose, and a line that already holds both the old and the new
+    path is about the two of them ("<new> is a symlink to <old>"). Rewriting
+    it would make both halves the same string, so it is left as is and named
+    in a warning for the user to decide.
+    """
+    content = read_text(filepath)
+    if content is None:
+        return 0, []
+
+    out: list[str] = []
+    changed: list[dict[str, Any]] = []
+    total = 0
+    pairs = (
+        (old_path, new_path),
+        (old_encoded, new_encoded),
+        (old_path, new_encoded),
+        (old_encoded, new_path),
+    )
+    for n, line in enumerate(content.split("\n"), start=1):
+        refs = line.count(old_path) + line.count(old_encoded)
+        if refs == 0:
+            out.append(line)
+            continue
+        if any(mentions_both(line, o, w) for o, w in pairs):
+            warn(
+                f"{filepath}:{n} names both the old and the new path; left unchanged, check it by hand"
+            )
+            out.append(line)
+            continue
+        after = replace_paths(line, old_path, new_path, old_encoded, new_encoded)
+        out.append(after)
+        changed.append({"line": n, "before": line, "after": after})
+        total += refs
+
+    if total == 0:
+        return 0, []
+    if not write_rewrite(filepath, content, "\n".join(out), total):
+        return 0, []
+    return total, changed
 
 
 # ── Regex replacement helper ──────────────────────────────────────────
@@ -876,9 +953,11 @@ def migrate_layer4_memory(
 
     for fpath in Path(memory_dir).rglob("*"):
         if fpath.is_file():
-            count = rewrite_paths_in_file(str(fpath), old_path, new_path, old_encoded, new_encoded)
+            count, lines = rewrite_memory_file(
+                str(fpath), old_path, new_path, old_encoded, new_encoded
+            )
             if count > 0:
-                add_change(4, str(fpath), f"Rewrote {count} refs in {fpath.name}")
+                add_change(4, str(fpath), f"Rewrote {count} refs in {fpath.name}", lines)
 
     return True
 
