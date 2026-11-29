@@ -3,6 +3,17 @@
 All notable changes to claude-mv are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **Layer 4 rewrites memory files line by line.** A line that already names both
+  the old and the new path (literal or encoded) describes the two of them, such as
+  "`<new>` is a symlink to `<old>`", so it is left unchanged and named in a warning
+  with `file:line`. Every rewritten line is printed under `L4:` and recorded as
+  `lines: [{line, before, after}]` in the `--json` change entry, `--dry-run`
+  included.
+
 ## [0.9.0]
 
 ### Added
