@@ -18,7 +18,7 @@ Instead, use one of the following methods:
 1. **GitHub Security Advisories** -- Open a private advisory at
    [github.com/justinstimatze/claude-mv/security/advisories/new](https://github.com/justinstimatze/claude-mv/security/advisories/new)
 
-2. **Email** -- Send details to **justinstimatze@gmail.com** with the subject
+2. **Email** -- Send details to **justin@justinstimatze.com** with the subject
    line `[claude-mv] Security vulnerability report`.
 
 Please include:
