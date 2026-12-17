@@ -1409,7 +1409,7 @@ class TestMoveDirectoryWithDescendants:
                 assert not os.path.exists(os.path.join(f["projects"], _encode(wt)))
                 body = _read(os.path.join(f["projects"], _encode(new_wt), f"wt{i}.jsonl"))
                 assert json.loads(body.splitlines()[0])["cwd"] == new_wt
-                assert f["old"] + "/" not in body
+                assert _j(f["old"]) + "/" not in body
             assert os.path.isfile(
                 os.path.join(f["projects"], _encode(f["new"]), "main-session.jsonl")
             )
@@ -1435,7 +1435,7 @@ class TestMoveDirectoryWithDescendants:
                 for line in _read(os.path.join(f["home"], ".claude", "history.jsonl")).splitlines()
             ]
             assert held in projects
-            assert f["new"] + "/old" not in projects
+            assert os.path.join(f["new"], "old") not in projects
 
     def test_target_that_is_another_source_aborts_before_the_move(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1474,7 +1474,8 @@ class TestMoveDirectoryWithDescendants:
             assert not os.path.exists(new)
             assert _snapshot(f["home"]) == before
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    @needs_mode_bits
+    @not_root
     def test_unreadable_project_file_aborts_before_the_move(self):
         # Preflight must look for .mcp.json at old (the dir has not moved yet).
         with tempfile.TemporaryDirectory() as tmp:
