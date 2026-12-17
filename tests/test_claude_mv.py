@@ -331,7 +331,7 @@ class TestMoveDirectory:
             mcp = json.dumps({"mcpServers": {"x": {"command": "x", "cwd": "PLACEHOLDER"}}})
             home, old, new = self._build(tmp)
             with open(os.path.join(old, ".mcp.json"), "w") as f:
-                f.write(mcp.replace("PLACEHOLDER", old))
+                f.write(mcp.replace("PLACEHOLDER", _j(old)))
             r = run_in_home(home, old, new, "--json")
             assert r.returncode == 0, r.stderr
             data = json.loads(r.stdout)
@@ -364,7 +364,7 @@ class TestMoveDirectory:
         with tempfile.TemporaryDirectory() as tmp:
             home, old, new = self._build(tmp)
             with open(os.path.join(old, ".mcp.json"), "w") as f:
-                f.write('{"cwd": "' + old + '"')
+                f.write('{"cwd": "' + _j(old) + '"')
             r = run_in_home(home, old, new, "--json")
             assert r.returncode == 4, r.stderr
             assert os.path.isfile(os.path.join(old, "README.md"))
