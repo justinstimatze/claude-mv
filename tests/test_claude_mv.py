@@ -9,11 +9,14 @@ import tempfile
 
 import pytest
 
-if sys.platform == "win32":
-    # This module is POSIX-only: it fakes the home dir with HOME (Windows reads
-    # USERPROFILE), uses "/" paths, and calls os.geteuid / getfacl / chmod modes at
-    # import time. Windows is covered by test_claude_mv_win.py.
-    pytest.skip("POSIX-only suite (HOME, geteuid, ACLs); see test_claude_mv_win.py", allow_module_level=True)
+IS_WINDOWS = sys.platform == "win32"
+# os.geteuid does not exist on Windows; evaluating it lazily keeps collection safe there.
+IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+
+needs_mode_bits = pytest.mark.skipif(
+    IS_WINDOWS, reason="POSIX mode bits: Windows chmod only toggles the read-only flag"
+)
+not_root = pytest.mark.skipif(IS_ROOT, reason="root bypasses file permissions")
 
 SCRIPT = os.path.join(os.path.dirname(__file__), "..", "claude-mv")
 
@@ -29,7 +32,23 @@ def run_claude_mv(*args: str, check: bool = False) -> subprocess.CompletedProces
 
 
 def _encode(path: str) -> str:
-    return "".join("-" if ch in "/._-" else ch for ch in path)
+    chars = "/\\:._-" if IS_WINDOWS else "/._-"
+    return "".join("-" if ch in chars else ch for ch in path)
+
+
+def _fake_home_env(home: str) -> dict[str, str]:
+    """Child environment whose home directory is `home` on every platform.
+
+    POSIX reads HOME; Windows' expanduser reads USERPROFILE (HOME is ignored).
+    """
+    env = os.environ.copy()
+    env["HOME"] = home
+    env["USERPROFILE"] = home
+    drive, tail = os.path.splitdrive(home)
+    if drive:
+        env["HOMEDRIVE"] = drive
+        env["HOMEPATH"] = tail
+    return env
 
 
 def run_in_home(
@@ -40,8 +59,7 @@ def run_in_home(
     env_overrides lets a test alter the child environment — e.g. PATH="" to
     hide getfacl and exercise the no-acl-tools fallback path.
     """
-    env = os.environ.copy()
-    env["HOME"] = home
+    env = _fake_home_env(home)
     if env_overrides:
         env.update(env_overrides)
     return subprocess.run(
@@ -268,9 +286,9 @@ class TestEndToEnd:
     def test_no_claude_dir(self):
         """Should handle missing ~/.claude gracefully."""
         # Use a path where ~/.claude doesn't exist
-        env = os.environ.copy()
-        env["HOME"] = os.path.join(self.tmpdir, "nohome")
-        os.makedirs(env["HOME"])
+        nohome = os.path.join(self.tmpdir, "nohome")
+        os.makedirs(nohome)
+        env = _fake_home_env(nohome)
         r = subprocess.run(
             [sys.executable, SCRIPT, self.old_path, self.new_path, "--json"],
             capture_output=True,
@@ -302,7 +320,8 @@ class TestReadabilityPreflight:
         os.chmod(transcript, transcript_mode)
         return home, old_path, new_path, transcript
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    @needs_mode_bits
+    @not_root
     def test_unreadable_blocks_migration(self):
         # 0o000, owned by us → 'mode' category → chmod remediation, no false
         # ACL-mask claim.
@@ -320,7 +339,8 @@ class TestReadabilityPreflight:
             finally:
                 os.chmod(transcript, 0o600)  # let TemporaryDirectory clean up
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    @needs_mode_bits
+    @not_root
     def test_fallback_heuristic_recommends_setfacl_without_getfacl(self):
         # Mode 0o044 (owner no read, group/other read advertised) with getfacl
         # hidden via PATH="" → 'mask?' fallback → must steer to setfacl, since
@@ -336,7 +356,7 @@ class TestReadabilityPreflight:
             finally:
                 os.chmod(transcript, 0o600)
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    @not_root
     def test_readable_files_pass_preflight(self):
         with tempfile.TemporaryDirectory() as tmp:
             home, old, new, _ = self._build(tmp, 0o600)
@@ -350,7 +370,8 @@ class TestAclMaskDetection:
     """Precise getfacl-based mask-clamp detection (replaces the old mode-bit
     heuristic that over-claimed 'mask' for any group/other read bit)."""
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ACLs (setfacl/getfacl) do not exist on Windows")
+    @not_root
     def test_detects_real_mask_clamp_and_clears_normal_file(self):
         mod = _load_module()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1459,9 +1480,9 @@ class TestDescendantConfirmation:
             assert r.returncode == 0, r.stdout + r.stderr
             assert [x["oldPaths"] for x in json.loads(r.stdout)["descendants"]] == [[p1, p2]]
 
+    @needs_mode_bits
+    @not_root
     def test_unreadable_descendant_transcript_blocks_migration(self):
-        if os.geteuid() == 0:
-            pytest.skip("root reads everything")
         with tempfile.TemporaryDirectory() as tmp:
             f = self._home(tmp)
             wt = os.path.join(f["old"], "wt")
