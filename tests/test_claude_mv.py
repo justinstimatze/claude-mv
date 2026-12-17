@@ -9,6 +9,12 @@ import tempfile
 
 import pytest
 
+if sys.platform == "win32":
+    # This module is POSIX-only: it fakes the home dir with HOME (Windows reads
+    # USERPROFILE), uses "/" paths, and calls os.geteuid / getfacl / chmod modes at
+    # import time. Windows is covered by test_claude_mv_win.py.
+    pytest.skip("POSIX-only suite (HOME, geteuid, ACLs); see test_claude_mv_win.py", allow_module_level=True)
+
 SCRIPT = os.path.join(os.path.dirname(__file__), "..", "claude-mv")
 
 

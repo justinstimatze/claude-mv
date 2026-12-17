@@ -525,3 +525,96 @@ class TestRewritePathsInJsonFile:
         rec1 = json.loads(lines[1])
         assert rec0["cwd"] == new_path
         assert rec1["file_path"] == new_path + r"\sub\file.txt"
+
+
+# ── Descendant project dirs (git worktrees) on Windows ───────────────
+
+
+class TestRepointsAndPathPattern:
+    def test_repoints_backslash_descendant(self):
+        m = _load_module()
+        old = r"C:\home\app"
+        assert m.repoints(old, old) is True
+        assert m.repoints(old + r"\.claude\worktrees\w1", old) is True
+        assert m.repoints("C:/home/app/sub", old) is True
+        assert m.repoints(r"C:\home\app-staging", old) is False
+
+    def test_repoints_respects_held_paths(self):
+        m = _load_module()
+        old = r"C:\home\app"
+        held = old + r"\wt"
+        m.held_paths.add(held)
+        try:
+            assert m.repoints(held, old) is False
+        finally:
+            m.held_paths.discard(held)
+
+    def test_path_pattern_maps_json_escaped_forms(self):
+        m = _load_module()
+        old, new = r"C:\home\app", r"D:\moved\app2"
+        text = json.dumps({"cwd": old + r"\sub"})
+        out = m.replace_paths(text, old, new, m.encode_path(old), m.encode_path(new))
+        assert json.loads(out) == {"cwd": new + r"\sub"}
+        assert m.count_paths(text, old, new, m.encode_path(old), m.encode_path(new)) == 1
+
+
+class TestDescendantEndToEnd:
+    """Rename a project that has a worktree project dir, with USERPROFILE redirected."""
+
+    def test_worktree_dir_and_claude_json_follow(self, tmp_path):
+        m = _load_module()
+        tmp = os.path.realpath(str(tmp_path))
+        home = os.path.join(tmp, "home")
+        claude = os.path.join(home, ".claude")
+        old = os.path.join(home, "WOODSHED")
+        new = os.path.join(home, "MOVED")
+        wt_old = os.path.join(old, ".claude", "worktrees", "w1")
+        wt_new = os.path.join(new, ".claude", "worktrees", "w1")
+        os.makedirs(wt_new)  # the directory move has already happened
+
+        def write(path, text):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+
+        def line(cwd):
+            return json.dumps({"type": "user", "cwd": cwd, "sessionId": "s"}) + "\n"
+
+        projects = os.path.join(claude, "projects")
+        write(os.path.join(projects, m.encode_path(old), "a.jsonl"), line(old))
+        write(os.path.join(projects, m.encode_path(wt_old), "b.jsonl"), line(wt_old))
+        write(
+            os.path.join(claude, "history.jsonl"),
+            json.dumps({"project": old, "display": "x"})
+            + "\n"
+            + json.dumps({"project": wt_old, "display": "y"})
+            + "\n",
+        )
+        write(
+            os.path.join(home, ".claude.json"),
+            json.dumps({"projects": {old: {"p": old}, wt_old: {"p": wt_old}}}),
+        )
+
+        env = os.environ.copy()
+        env["USERPROFILE"] = home
+        drive, rest = os.path.splitdrive(home)
+        env["HOMEDRIVE"] = drive
+        env["HOMEPATH"] = rest or "\\"
+        r = subprocess.run(
+            [sys.executable, SCRIPT, old, new, "--force"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+
+        assert os.path.isdir(os.path.join(projects, m.encode_path(new)))
+        assert os.path.isdir(os.path.join(projects, m.encode_path(wt_new)))
+        assert not os.path.exists(os.path.join(projects, m.encode_path(old)))
+        assert not os.path.exists(os.path.join(projects, m.encode_path(wt_old)))
+        with open(os.path.join(home, ".claude.json"), encoding="utf-8") as f:
+            keys = set(json.load(f)["projects"])
+        assert keys == {new, wt_new}
+        with open(os.path.join(claude, "history.jsonl"), encoding="utf-8") as f:
+            projs = [json.loads(x)["project"] for x in f if x.strip()]
+        assert projs == [new, wt_new]

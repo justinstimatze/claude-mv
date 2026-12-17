@@ -81,6 +81,10 @@ def path_segments(p: str) -> list[str]:
     return [x for x in p.split("/") if x]
 
 
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+
+
 def pid_alive(pid: int | None) -> bool:
     """Cross-platform PID liveness check.
 
@@ -90,19 +94,15 @@ def pid_alive(pid: int | None) -> bool:
     """
     if pid is None:
         return False
-    if IS_WINDOWS:
+    if sys.platform == "win32":
         try:
             import ctypes
             from ctypes import wintypes
         except ImportError:
             return False
         kernel32 = ctypes.windll.kernel32
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
         try:
-            handle = kernel32.OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
-            )
+            handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         except (OSError, ValueError):
             return False
         if not handle:
@@ -110,7 +110,7 @@ def pid_alive(pid: int | None) -> bool:
         try:
             exit_code = wintypes.DWORD()
             if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return exit_code.value == STILL_ACTIVE
+                return exit_code.value == _STILL_ACTIVE
             return False
         finally:
             kernel32.CloseHandle(handle)
@@ -130,6 +130,7 @@ def json_string_content(s: str) -> str:
     On Windows this doubles backslashes (path separator becomes \\\\ on disk).
     On posix it is usually a no-op."""
     return json.dumps(s)[1:-1]
+
 
 # ── Exit codes ────────────────────────────────────────────────────────
 EXIT_OK = 0
@@ -556,7 +557,7 @@ def validate_json(filepath: str) -> bool:
         with open(filepath, "r", encoding="utf-8") as f:
             json.load(f)
         return True
-    except (json.JSONDecodeError, OSError) as e:
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
         warn(f"JSON validation failed for {filepath}: {e}")
         return False
 
@@ -646,9 +647,9 @@ def warn_source_sessions(src_claude_dir: str, old_path: str) -> None:
             continue
         fpath = os.path.join(sessions_dir, fname)
         try:
-            with open(fpath, "r") as f:
+            with open(fpath, "r", encoding="utf-8") as f:
                 data = json.load(f)
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
             # Unreadable session file is itself a signal we can't verify liveness.
             warn(
                 f"Cannot read source session file {fname} — unable to verify source-account "
@@ -656,7 +657,7 @@ def warn_source_sessions(src_claude_dir: str, old_path: str) -> None:
             )
             continue
         cwd = data.get("cwd", "")
-        if cwd == old_path or cwd.startswith(old_path + "/"):
+        if is_path_under(cwd, old_path):
             warn(
                 f"Source account has a session record for {cwd} (pid={data.get('pid')}). "
                 f"Liveness can't be verified across accounts — ensure it is closed before relying "
@@ -707,6 +708,10 @@ def classify_unreadable(fpath: str) -> str:
     'ownership' — owned by another account. Fix: as that account, chmod/setfacl.
     'mode'      — we own it but the mode is too restrictive. Fix: chmod u+rX.
     """
+    if IS_WINDOWS:
+        # No POSIX uid, mode bits or getfacl here: an unreadable file is a
+        # sharing/ACL problem the POSIX remediation text cannot fix.
+        return "mode"
     if acl_mask_clamps_read(fpath) is True:
         return "mask"
     try:
@@ -949,7 +954,7 @@ def repoints(path: str, old_path: str) -> bool:
     under it whose project dir was not skipped (see held_paths)."""
     if path == old_path:
         return True
-    return path.startswith(old_path + "/") and path not in held_paths
+    return is_strictly_under(path, old_path) and path not in held_paths
 
 
 def _transcript_cwds(project_dir: str) -> tuple[set[str], int]:
@@ -983,11 +988,11 @@ def _known_project_paths(claude_json: str, history: str) -> set[str]:
     paths: set[str] = set()
     if os.path.isfile(claude_json):
         try:
-            with open(claude_json, "r") as f:
+            with open(claude_json, "r", encoding="utf-8") as f:
                 projects = json.load(f).get("projects", {})
             if isinstance(projects, dict):
                 paths.update(k for k in projects if isinstance(k, str))
-        except (json.JSONDecodeError, OSError, AttributeError):
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError, AttributeError):
             pass  # a broken .claude.json just gives no evidence; Layer 6 reports it
     if os.path.isfile(history):
         try:
@@ -1033,7 +1038,6 @@ def discover_descendants(
     if not os.path.isdir(projects_dir):
         return
     prefix = old_encoded + "-"
-    under = old_path + "/"
 
     known_by_encoding: dict[str, set[str]] = {}
     for p in _known_project_paths(claude_json, history):
@@ -1049,8 +1053,8 @@ def discover_descendants(
         cwds, unreadable = _transcript_cwds(dirpath)
         cwd_evidence = {p for p in cwds if encode_path(p) == dirname}
         evidence = cwd_evidence | known_by_encoding.get(dirname, set())
-        mine = sorted(p for p in evidence if p.startswith(under))
-        others = sorted(p for p in evidence if not p.startswith(under))
+        mine = sorted(p for p in evidence if is_strictly_under(p, old_path))
+        others = sorted(p for p in evidence if not is_strictly_under(p, old_path))
 
         if mine and not others and not cwd_evidence:
             # A .claude.json key or history entry says a path existed, not what this
@@ -1574,9 +1578,9 @@ def _layer6_inject(
         log("  No source .claude.json — nothing to inject (OK)")
         return True
     try:
-        with open(src_claude_json, "r") as f:
+        with open(src_claude_json, "r", encoding="utf-8") as f:
             src_data = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
         err(f"Cannot read source .claude.json: {e}")
         return False
 
@@ -1595,9 +1599,9 @@ def _layer6_inject(
     dst_existed = os.path.isfile(dst_claude_json)
     if dst_existed:
         try:
-            with open(dst_claude_json, "r") as f:
+            with open(dst_claude_json, "r", encoding="utf-8") as f:
                 dst_data = json.load(f)
-        except (json.JSONDecodeError, OSError) as e:
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
             err(f"Cannot read destination .claude.json: {e}")
             return False
     else:
