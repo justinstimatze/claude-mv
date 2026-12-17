@@ -12,6 +12,8 @@ Flags:
   --from-home SRC_HOME  read source state from another account's home; implies --copy
                         (<old> must be the literal path the source account used)
   --with-history        copy mode only: also carry the project's history.jsonl lines
+  --no-descendants      only migrate the project's own dir, not those of paths under it;
+                        references to those paths are still repointed, as before
 
 Layers updated:
   1. ~/.claude/projects/<encoded>/          directory rename / deep merge / copy
@@ -23,6 +25,15 @@ Layers updated:
   7. <new>/.mcp.json                        absolute paths in MCP config
   8. <new>/.claude/settings[.local].json    path refs in project settings
   9. ~/.claude/sessions/*.json              stale cwd in session tracking
+
+Descendant project dirs:
+  Paths under <old> (e.g. git worktrees at <old>/.claude/worktrees/<name>) get their
+  own ~/.claude/projects/<encoded>/ dirs. Layers 5, 6 and 9 already repoint their
+  entries by prefix, so layers 1-4 are also run for each of those dirs. Because the
+  encoding is lossy (<old>-x and <old>/x encode alike), a dir is only migrated once
+  its original path is confirmed — from transcript cwd fields, ~/.claude.json keys
+  or history.jsonl — to lie under <old>. Unconfirmed dirs are skipped with a warning.
+  The descendant paths need not exist on disk (a deleted worktree still migrates).
 """
 
 import argparse
@@ -35,7 +46,8 @@ import subprocess
 import sys
 import tempfile
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 from typing import Any, NoReturn
@@ -58,12 +70,44 @@ backup_manifest: list[tuple[str, str]] = []  # (backup_path, original_path)
 backup_renames: list[tuple[str, str]] = []  # (from, to) for dir renames
 created_files: list[str] = []  # files copied in (copy mode) — for rollback unlink
 created_dirs: list[str] = []  # dirs made in copy mode (merge case) — pruned on rollback
-copy_created_root: str | None = None  # dst project dir we created wholesale (copy mode)
+copy_created_roots: list[str] = []  # dst project dirs we created wholesale (copy mode)
 # dst files (history/.claude.json) we created from absent — rollback unlinks them
 created_fresh_files: list[str] = []
 modified_files: list[str] = []  # track for post-migration verification
 # per-file (file, refs, bytesBefore/After, linesBefore/After) for external verification
 manifest: list[dict[str, object]] = []
+
+
+@dataclass
+class Descendant:
+    """A confirmed project dir for a path under old_path (e.g. a git worktree).
+
+    old_paths holds every confirmed original path that encodes to old_encoded —
+    normally one; more only when the lossy encoding put two real paths under
+    old_path into one dir. They all map to the same new_encoded, because
+    encode_path works character by character and they share the old_path prefix.
+    """
+
+    old_encoded: str
+    new_encoded: str
+    old_paths: list[str]
+    new_paths: list[str]
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "oldEncoded": self.old_encoded,
+            "newEncoded": self.new_encoded,
+            "oldPaths": self.old_paths,
+            "newPaths": self.new_paths,
+        }
+
+
+descendants: list[Descendant] = []
+# candidate dirs sharing the encoded prefix that were NOT migrated, with the reason
+descendants_skipped: list[dict[str, object]] = []
+# paths under old_path whose project dir was skipped: Layers 5, 6 and 9 leave their
+# references alone, so they keep pointing at the dir that is still there
+held_paths: set[str] = set()
 json_mode = False
 dry_run = False
 migration_in_progress = False  # set True during layer execution
@@ -167,27 +211,30 @@ def rollback() -> None:
             err(f"Rollback rename failed {dst} -> {src}: {e}")
     # Undo copy-mode staging (Layer 1 copy_tree_no_overwrite). The source is never
     # touched in copy mode, so we only remove what we created in the destination.
-    if copy_created_root is not None and os.path.isdir(copy_created_root):
+    # With descendants, one run can create some project dirs wholesale and merge into
+    # others, so both undo paths run: whole roots first, then any remaining files.
+    for root in reversed(copy_created_roots):
+        if not os.path.isdir(root):
+            continue
         try:
-            shutil.rmtree(copy_created_root, ignore_errors=True)
-            log(f"  Removed copied project dir {copy_created_root}")
+            shutil.rmtree(root, ignore_errors=True)
+            log(f"  Removed copied project dir {root}")
         except OSError as e:
-            err(f"Rollback failed to remove {copy_created_root}: {e}")
-    else:
-        for f in reversed(created_files):
-            try:
-                if os.path.isfile(f):
-                    os.unlink(f)
-                    log(f"  Removed copied file {f}")
-            except OSError as e:
-                err(f"Rollback failed to remove {f}: {e}")
-        # Prune dirs we made (deepest first); rmdir only removes empty ones, so a
-        # dir that pre-existed or still holds files is left untouched.
-        for d in reversed(created_dirs):
-            try:
-                os.rmdir(d)
-            except OSError:
-                pass
+            err(f"Rollback failed to remove {root}: {e}")
+    for f in reversed(created_files):
+        try:
+            if os.path.isfile(f):
+                os.unlink(f)
+                log(f"  Removed copied file {f}")
+        except OSError as e:
+            err(f"Rollback failed to remove {f}: {e}")
+    # Prune dirs we made (deepest first); rmdir only removes empty ones, so a
+    # dir that pre-existed or still holds files is left untouched.
+    for d in reversed(created_dirs):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
     # Remove dst files we created from absent (history.jsonl / .claude.json). They
     # had no prior content to back up, so the clean undo is to delete them.
     for f in reversed(created_fresh_files):
@@ -260,15 +307,37 @@ def replace_in_file(filepath: str, old: str, new: str) -> int:
     return count
 
 
+def path_pattern(
+    old_path: str, new_path: str, old_encoded: str, new_encoded: str
+) -> tuple[re.Pattern[str], dict[str, str]]:
+    """One regex over all four path forms, longest first, new forms mapped to themselves.
+
+    An old path that is really the start of a new one is therefore never rewritten:
+    when new_path extends old_path (app -> app-renamed) every new path contains the
+    old one, and sequential str.replace calls turned a re-run, or a deep merge into a
+    dir already holding new-path transcripts, into app-renamed-renamed. A single
+    pass also never rescans text it just inserted, which is what the old "replace
+    encoded first" ordering rule worked around.
+    """
+    mapping = {new_path: new_path, new_encoded: new_encoded}
+    mapping[old_path] = new_path
+    mapping[old_encoded] = new_encoded
+    pattern = re.compile("|".join(re.escape(k) for k in sorted(mapping, key=len, reverse=True)))
+    return pattern, mapping
+
+
+def count_paths(text: str, old_path: str, new_path: str, old_encoded: str, new_encoded: str) -> int:
+    """How many old-path references replace_paths would rewrite in text."""
+    pattern, mapping = path_pattern(old_path, new_path, old_encoded, new_encoded)
+    return sum(1 for m in pattern.finditer(text) if mapping[m.group(0)] != m.group(0))
+
+
 def replace_paths(
     text: str, old_path: str, new_path: str, old_encoded: str, new_encoded: str
 ) -> str:
-    """Replace both the literal and the encoded old path in text."""
-    # Order matters: if new_path contains old_encoded, we must replace
-    # encoded first to avoid corrupting the freshly-inserted new_path.
-    if old_encoded in new_path:
-        return text.replace(old_encoded, new_encoded).replace(old_path, new_path)
-    return text.replace(old_path, new_path).replace(old_encoded, new_encoded)
+    """Replace both the literal and the encoded old path in text, idempotently."""
+    pattern, mapping = path_pattern(old_path, new_path, old_encoded, new_encoded)
+    return pattern.sub(lambda m: mapping[m.group(0)], text)
 
 
 def write_rewrite(filepath: str, content: str, new_content: str, refs: int) -> bool:
@@ -312,7 +381,7 @@ def rewrite_paths_in_file(
     if content is None:
         return 0
 
-    total = content.count(old_path) + content.count(old_encoded)
+    total = count_paths(content, old_path, new_path, old_encoded, new_encoded)
     if total == 0:
         return 0
 
@@ -351,7 +420,7 @@ def rewrite_memory_file(
         (old_encoded, new_path),
     )
     for n, line in enumerate(content.split("\n"), start=1):
-        refs = line.count(old_path) + line.count(old_encoded)
+        refs = count_paths(line, old_path, new_path, old_encoded, new_encoded)
         if refs == 0:
             out.append(line)
             continue
@@ -569,7 +638,11 @@ def classify_unreadable(fpath: str) -> str:
 
 
 def preflight_readability(
-    old_project_dir: str, new_path: str, claude_json: str, history: str
+    old_project_dir: str,
+    new_path: str,
+    claude_json: str,
+    history: str,
+    extra_project_dirs: Collection[str] = (),
 ) -> list[tuple[str, str]]:
     """Scan every file claude-mv will READ for readability by the current uid.
 
@@ -585,14 +658,16 @@ def preflight_readability(
     Returns (file, category) pairs for each unreadable file, where category comes
     from classify_unreadable(). Sessions/ files are intentionally excluded: layer
     9 already skips unreadable session files gracefully, and relevance can't be
-    judged without reading cwd.
+    judged without reading cwd. extra_project_dirs are the source dirs of confirmed
+    descendants, which layers 1-4 read just like old_project_dir.
     """
     targets: list[str] = []
 
-    if os.path.isdir(old_project_dir):
-        for p in Path(old_project_dir).rglob("*"):
-            if p.is_file():
-                targets.append(str(p))
+    for project_dir in (old_project_dir, *extra_project_dirs):
+        if os.path.isdir(project_dir):
+            for p in Path(project_dir).rglob("*"):
+                if p.is_file():
+                    targets.append(str(p))
 
     for extra in (
         history,
@@ -714,9 +789,17 @@ def auto_detect_old_path(new_path: str) -> str | None:
 
 # ── Encoding collision detection ──────────────────────────────────────
 def check_encoding_collision(
-    old_path: str, new_path: str, old_encoded: str, new_encoded: str
+    old_path: str,
+    new_path: str,
+    old_encoded: str,
+    new_encoded: str,
+    also_ok: Collection[str] = (),
 ) -> bool:
-    """Check if new_encoded already exists for a DIFFERENT project."""
+    """Check if new_encoded already exists for a DIFFERENT project.
+
+    also_ok lists further paths that belong to this migration (a descendant can
+    have more than one confirmed path in one dir), so they are not collisions.
+    """
     projects_dir = os.path.expanduser("~/.claude/projects")
     new_project_dir = os.path.join(projects_dir, new_encoded)
 
@@ -742,6 +825,7 @@ def check_encoding_collision(
                         encode_path(project) == new_encoded
                         and project != old_path
                         and project != new_path
+                        and project not in also_ok
                     ):
                         warn(
                             f"Encoding collision: {new_encoded} also matches "
@@ -753,6 +837,167 @@ def check_encoding_collision(
             pass
 
     return False
+
+
+# ── Descendant project dirs ───────────────────────────────────────────
+# A top-level-or-nested "cwd" key in a transcript line. The value is captured as a
+# JSON string literal and decoded with json.loads, so escapes are handled exactly.
+# Inside a JSON string a quote is always escaped, so text that merely mentions
+# "cwd" in a message can't match.
+_CWD_FIELD = re.compile(r'"cwd"\s*:\s*("(?:[^"\\]|\\.)*")')
+
+
+def repoints(path: str, old_path: str) -> bool:
+    """True if a reference to path moves with old_path: the path itself, or a path
+    under it whose project dir was not skipped (see held_paths)."""
+    if path == old_path:
+        return True
+    return path.startswith(old_path + "/") and path not in held_paths
+
+
+def _transcript_cwds(project_dir: str) -> tuple[set[str], int]:
+    """Distinct cwd values recorded in a project dir's *.jsonl files.
+
+    Returns (cwds, unreadable_count). Reads line by line, so a multi-MB transcript
+    is never held in memory whole.
+    """
+    found: set[str] = set()
+    unreadable = 0
+    for fpath in Path(project_dir).rglob("*.jsonl"):
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="surrogateescape") as f:
+                for line in f:
+                    if '"cwd"' not in line:
+                        continue
+                    for m in _CWD_FIELD.finditer(line):
+                        try:
+                            value = json.loads(m.group(1))
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(value, str):
+                            found.add(value)
+        except OSError:
+            unreadable += 1
+    return found, unreadable
+
+
+def _known_project_paths(claude_json: str, history: str) -> set[str]:
+    """Project paths named in .claude.json "projects" keys and history.jsonl "project"."""
+    paths: set[str] = set()
+    if os.path.isfile(claude_json):
+        try:
+            with open(claude_json, "r") as f:
+                projects = json.load(f).get("projects", {})
+            if isinstance(projects, dict):
+                paths.update(k for k in projects if isinstance(k, str))
+        except (json.JSONDecodeError, OSError, AttributeError):
+            pass  # a broken .claude.json just gives no evidence; Layer 6 reports it
+    if os.path.isfile(history):
+        try:
+            with open(history, "r", encoding="utf-8", errors="surrogateescape") as f:
+                for line in f:
+                    try:
+                        entry = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    project = entry.get("project") if isinstance(entry, dict) else None
+                    if isinstance(project, str):
+                        paths.add(project)
+        except OSError:
+            pass
+    return paths
+
+
+def discover_descendants(
+    projects_dir: str,
+    old_path: str,
+    new_path: str,
+    old_encoded: str,
+    new_encoded: str,
+    claude_json: str,
+    history: str,
+) -> None:
+    """Find and confirm project dirs belonging to paths under old_path.
+
+    Fills the descendants / descendants_skipped globals. A candidate is any dir in
+    projects_dir named old_encoded + "-...". Encoding is lossy, so a name match alone
+    proves nothing: /x/app-old and /x/app/old both encode to -x-app-old. Each
+    candidate is therefore checked against evidence of the real path(s) it holds —
+    transcript cwd fields, .claude.json keys, history.jsonl projects — keeping only
+    paths P with encode_path(P) == dirname. Then:
+
+      all such P under old_path        -> confirmed descendant, migrated
+      some under old_path, some not    -> shared by two projects: skipped, WARNING
+      none under old_path              -> another project (a sibling): left alone
+      no evidence at all               -> unconfirmable: skipped, WARNING
+
+    Nothing is ever guessed from the dir name. Read-only, so safe under --dry-run.
+    """
+    if not os.path.isdir(projects_dir):
+        return
+    prefix = old_encoded + "-"
+    under = old_path + "/"
+
+    known_by_encoding: dict[str, set[str]] = {}
+    for p in _known_project_paths(claude_json, history):
+        known_by_encoding.setdefault(encode_path(p), set()).add(p)
+
+    for dirname in sorted(os.listdir(projects_dir)):
+        if not dirname.startswith(prefix):
+            continue
+        dirpath = os.path.join(projects_dir, dirname)
+        if not os.path.isdir(dirpath):
+            continue
+
+        cwds, unreadable = _transcript_cwds(dirpath)
+        cwd_evidence = {p for p in cwds if encode_path(p) == dirname}
+        evidence = cwd_evidence | known_by_encoding.get(dirname, set())
+        mine = sorted(p for p in evidence if p.startswith(under))
+        others = sorted(p for p in evidence if not p.startswith(under))
+
+        if mine and not others and not cwd_evidence:
+            # A .claude.json key or history entry says a path existed, not what this
+            # dir holds: a sibling's memory-only dir and a stale key for a deleted
+            # descendant share one name. Only the dir's own transcripts can move it.
+            warn(
+                f"Skipping {dirname}: only .claude.json or history.jsonl names "
+                f"{', '.join(mine)}; no transcript in it records that cwd, so it may "
+                f"belong to another project. Left in place with its references "
+                f"unchanged — rename it by hand if it belongs to {old_path}."
+            )
+            held_paths.update(mine)
+            descendants_skipped.append({"encoded": dirname, "reason": "unconfirmed", "paths": mine})
+        elif mine and not others:
+            new_paths = [new_path + p[len(old_path) :] for p in mine]
+            descendants.append(Descendant(dirname, encode_path(new_paths[0]), mine, new_paths))
+        elif mine:
+            warn(
+                f"Skipping {dirname}: it holds sessions for paths both under "
+                f"{old_path} ({', '.join(mine)}) and outside it ({', '.join(others)}). "
+                f"Moving it would break the other project — migrate it by hand."
+            )
+            held_paths.update(mine)
+            descendants_skipped.append(
+                {"encoded": dirname, "reason": "shared", "paths": mine + others}
+            )
+        elif others:
+            log(f"  Not a descendant (belongs to {', '.join(others)}): {dirname}")
+            descendants_skipped.append({"encoded": dirname, "reason": "unrelated", "paths": others})
+        elif dirname == new_encoded:
+            # The main migration's own target, sharing the prefix because new_path
+            # extends old_path (app -> app-v2). Layer 1 deep-merges into it. It is
+            # still classified above, so a real descendant app/v2 living in it is
+            # caught by the target-is-another-source check in main().
+            log(f"  Main migration target (no other evidence): {dirname}")
+        else:
+            detail = f" ({unreadable} transcript(s) unreadable)" if unreadable else ""
+            warn(
+                f"Skipping {dirname}: shares the encoded prefix of {old_path} but no "
+                f"transcript cwd, .claude.json key or history entry confirms its real "
+                f"path{detail}. Left in place — rename it by hand if it belongs to "
+                f"{old_path}."
+            )
+            descendants_skipped.append({"encoded": dirname, "reason": "unconfirmed", "paths": []})
 
 
 # ── Deep merge directories ────────────────────────────────────────────
@@ -800,9 +1045,8 @@ def copy_tree_no_overwrite(src: str, dst: str) -> int:
     when the destination root did not pre-exist, the root itself, so rollback() can
     remove exactly what we created without ever touching the source.
     """
-    global copy_created_root
     if not dry_run and not os.path.isdir(dst):
-        copy_created_root = dst
+        copy_created_roots.append(dst)
 
     copied = 0
     for root, _dirs, files in os.walk(src):
@@ -849,6 +1093,7 @@ def migrate_layer1_project_dir(
     src_claude_dir: str,
     dst_claude_dir: str,
     copy_mode: bool,
+    label: str = "",
 ) -> bool:
     """Layer 1: Rename/deep-merge (move) or copy the project directory.
 
@@ -857,7 +1102,7 @@ def migrate_layer1_project_dir(
     Copy mode (copy_mode True, incl. cross-account): read source project dir from
     src_claude_dir and COPY it into dst_claude_dir, leaving the source intact.
     """
-    log("Layer 1: Project directory")
+    log(f"Layer 1: Project directory{label}")
 
     old_dir = os.path.join(src_claude_dir, "projects", old_encoded)
     new_dir = os.path.join(dst_claude_dir, "projects", new_encoded)
@@ -895,6 +1140,7 @@ def migrate_layer2_jsonl(
     new_path: str,
     old_encoded: str,
     new_encoded: str,
+    label: str = "",
 ) -> bool:
     """Layer 2: Rewrite paths in session JSONL files.
 
@@ -903,7 +1149,7 @@ def migrate_layer2_jsonl(
     JSON-aware per-field replacement of multi-MB transcripts is impractical and
     the functional fields (cwd, file_path) must be updated for --continue to work.
     """
-    log("Layer 2: Session transcripts")
+    log(f"Layer 2: Session transcripts{label}")
     if not os.path.isdir(new_project_dir):
         log("  No project dir, skipping")
         return True
@@ -922,9 +1168,10 @@ def migrate_layer3_subagents(
     new_path: str,
     old_encoded: str,
     new_encoded: str,
+    label: str = "",
 ) -> bool:
     """Layer 3: Rewrite paths in subagent meta files."""
-    log("Layer 3: Subagent metadata")
+    log(f"Layer 3: Subagent metadata{label}")
     if not os.path.isdir(new_project_dir):
         log("  No project dir, skipping")
         return True
@@ -943,9 +1190,10 @@ def migrate_layer4_memory(
     new_path: str,
     old_encoded: str,
     new_encoded: str,
+    label: str = "",
 ) -> bool:
     """Layer 4: Rewrite path refs in memory files."""
-    log("Layer 4: Memory files")
+    log(f"Layer 4: Memory files{label}")
     memory_dir = os.path.join(new_project_dir, "memory")
     if not os.path.isdir(memory_dir):
         log("  No memory dir (OK)")
@@ -975,7 +1223,7 @@ def _splice_history_project(stripped: str, old_path: str, new_path: str) -> tupl
     except json.JSONDecodeError:
         return stripped, False
     project = entry.get("project", "")
-    if not (project == old_path or project.startswith(old_path + "/")):
+    if not repoints(project, old_path):
         return stripped, False
     new_project = new_path + project[len(old_path) :]
     old_fragment = json.dumps(project)
@@ -1178,7 +1426,7 @@ def migrate_layer6_claude_json(
 
     # Rename sub-project keys (e.g. /old/path/subdir)
     for key in list(projects.keys()):
-        if key.startswith(old_path + "/"):
+        if key != old_path and repoints(key, old_path):
             new_key = new_path + key[len(old_path) :]
             val_str = json.dumps(projects.pop(key))
             val_str = path_pattern.sub(lambda m: new_path, val_str)
@@ -1226,7 +1474,7 @@ def _layer6_inject(
     src_projects = src_data.get("projects", {})
     entries: list[tuple[str, object]] = []
     for key, val in src_projects.items():
-        if key == old_path or key.startswith(old_path + "/"):
+        if repoints(key, old_path):
             new_key = new_path + key[len(old_path) :]
             entries.append((new_key, val))
 
@@ -1331,7 +1579,7 @@ def migrate_layer9_sessions(old_path: str, new_path: str) -> bool:
             continue
 
         cwd = data.get("cwd", "")
-        if cwd != old_path and not cwd.startswith(old_path + "/"):
+        if not repoints(cwd, old_path):
             continue
 
         # Check if PID is dead (only update stale sessions)
@@ -1361,7 +1609,82 @@ def migrate_layer9_sessions(old_path: str, new_path: str) -> bool:
     return True
 
 
+def project_dir_layers(
+    dir_old_encoded: str,
+    dir_new_encoded: str,
+    src_claude_dir: str,
+    dst_claude_dir: str,
+    copy_mode: bool,
+    rewrite: tuple[str, str, str, str],
+    label: str = "",
+) -> list[tuple[int, Callable[[], bool]]]:
+    """Layers 1-4 for one project dir: the main one, or a descendant's.
+
+    rewrite is the (old_path, new_path, old_encoded, new_encoded) of the MAIN move,
+    even for a descendant: everything under old_path moved, so its transcripts'
+    references to the worktree and to the parent repo alike move with it, and the
+    encoded prefix carries a descendant's encoded name across too.
+    """
+    new_dir = os.path.join(dst_claude_dir, "projects", dir_new_encoded)
+    old_dir = os.path.join(dst_claude_dir, "projects", dir_old_encoded)
+    src_dir = os.path.join(src_claude_dir, "projects", dir_old_encoded)
+    old_path, new_path, old_encoded, new_encoded = rewrite
+
+    # After layer 1, files live in new_dir. In dry-run nothing is moved/copied, so
+    # they remain at the source (old_dir same-account, src_dir cross-account);
+    # pointing layers 2-4 there keeps dry-run previews accurate.
+    def effective_dir() -> str:
+        if os.path.isdir(new_dir):
+            return new_dir
+        if os.path.isdir(old_dir):
+            return old_dir
+        if os.path.isdir(src_dir):
+            return src_dir
+        return new_dir  # fallback
+
+    return [
+        (
+            1,
+            lambda: migrate_layer1_project_dir(
+                dir_old_encoded, dir_new_encoded, src_claude_dir, dst_claude_dir, copy_mode, label
+            ),
+        ),
+        (
+            2,
+            lambda: migrate_layer2_jsonl(
+                effective_dir(), old_path, new_path, old_encoded, new_encoded, label
+            ),
+        ),
+        (
+            3,
+            lambda: migrate_layer3_subagents(
+                effective_dir(), old_path, new_path, old_encoded, new_encoded, label
+            ),
+        ),
+        (
+            4,
+            lambda: migrate_layer4_memory(
+                effective_dir(), old_path, new_path, old_encoded, new_encoded, label
+            ),
+        ),
+    ]
+
+
 # ── Post-migration verification ───────────────────────────────────────
+def verify_descendant_dirs(claude_dir: str) -> None:
+    """Warn if a confirmed descendant's dir is still under its old name after a move.
+
+    verify_no_residual only rescans files claude-mv rewrote, so it can't see a dir
+    left behind (e.g. a deep merge that hit conflicts and kept the source).
+    """
+    for d in descendants:
+        if d.old_encoded == d.new_encoded:
+            continue
+        old_dir = os.path.join(claude_dir, "projects", d.old_encoded)
+        if os.path.isdir(old_dir):
+            warn(f"Residual: descendant project dir still present: {old_dir}")
+
+
 def verify_no_residual(old_path: str, new_path: str, old_encoded: str, new_encoded: str) -> None:
     """Check modified files for any remaining old path references."""
     log("Verification: checking for residual old paths...")
@@ -1400,6 +1723,8 @@ def emit_json_report(exit_code: int) -> None:
         "version": VERSION,
         "changes": changes,
         "manifest": manifest,
+        "descendants": [d.to_json() for d in descendants],
+        "descendantsSkipped": descendants_skipped,
         "warnings": warnings,
         "errors": errors,
         "backupDir": backup_dir,
@@ -1419,6 +1744,17 @@ def emit_human_report(exit_code: int, new_path: str) -> None:
         log("ROLLED BACK after error — see above")
     elif exit_code == EXIT_NOOP:
         log("Nothing to do")
+
+    if descendants:
+        verb = "would migrate" if dry_run else "migrated"
+        log(f"Descendant project dirs ({verb}): {len(descendants)}")
+        for d in descendants:
+            log(f"  {d.old_encoded} -> {d.new_encoded}")
+    flagged = [s for s in descendants_skipped if s["reason"] != "unrelated"]
+    if flagged:
+        log(f"Descendant project dirs skipped: {len(flagged)}")
+        for s in flagged:
+            log(f"  {s['encoded']} ({s['reason']})")
 
     if warnings:
         log(f"{len(warnings)} warning(s)")
@@ -1477,6 +1813,11 @@ def main() -> None:
         "--with-history",
         action="store_true",
         help="Copy mode only: also carry the project's history.jsonl lines to the new location.",
+    )
+    parser.add_argument(
+        "--no-descendants",
+        action="store_true",
+        help="Don't migrate project dirs of paths under old-path (e.g. git worktrees).",
     )
     parser.add_argument("--version", action="version", version=f"claude-mv {VERSION}")
     args = parser.parse_args()
@@ -1557,7 +1898,6 @@ def main() -> None:
 
     old_encoded = encode_path(old_path)
     new_encoded = encode_path(new_path)
-    new_project_dir = os.path.join(claude_dir, "projects", new_encoded)
 
     log(f"Old path:    {old_path}")
     log(f"New path:    {new_path}")
@@ -1566,9 +1906,52 @@ def main() -> None:
     log(f"Dry run:     {dry_run}")
     log("")
 
+    # ── Descendant project dirs (read-only discovery) ─────────────────
+    if not args.no_descendants:
+        log("Descendant project dirs:")
+        discover_descendants(
+            os.path.join(src_claude_dir, "projects"),
+            old_path,
+            new_path,
+            old_encoded,
+            new_encoded,
+            src_claude_json,
+            src_history,
+        )
+        for d in descendants:
+            log(f"  {d.old_encoded} -> {d.new_encoded}  ({', '.join(d.old_paths)})")
+        if not descendants:
+            log("  None")
+        log("")
+
     # ── Encoding collision check ──────────────────────────────────────
     if check_encoding_collision(old_path, new_path, old_encoded, new_encoded):
         die(f"Encoding collision detected for {new_encoded}. Aborting to prevent data loss.")
+    for d in descendants:
+        if check_encoding_collision(
+            d.old_paths[0],
+            d.new_paths[0],
+            d.old_encoded,
+            d.new_encoded,
+            also_ok=d.old_paths + d.new_paths,
+        ):
+            die(
+                f"Encoding collision detected for descendant {d.new_encoded}. "
+                f"Aborting to prevent data loss."
+            )
+    # A project's target name must not be another project's source name in this
+    # same run: renaming into it would merge two projects (possible when new_path
+    # extends old_path, e.g. app -> app-v2 next to a real descendant app/v2).
+    renames = [(old_encoded, new_encoded)] + [(d.old_encoded, d.new_encoded) for d in descendants]
+    sources = {src for src, dst in renames if src != dst}
+    # a skipped dir holding a descendant's sessions is a source left in place
+    sources |= {str(s["encoded"]) for s in descendants_skipped if s["reason"] != "unrelated"}
+    for src, dst in renames:
+        if src != dst and dst in sources:
+            die(
+                f"Encoding collision: target {dst} is also the source dir of another "
+                f"project in this migration. Aborting to prevent data loss."
+            )
 
     # ── Prefix collision check ────────────────────────────────────────
     # Warn if old_path is a prefix of any sibling project (str.replace in
@@ -1618,7 +2001,11 @@ def main() -> None:
     else:
         preflight_history = dst_history
     unreadable = preflight_readability(
-        preflight_old_dir, new_path, src_claude_json, preflight_history
+        preflight_old_dir,
+        new_path,
+        src_claude_json,
+        preflight_history,
+        [os.path.join(src_claude_dir, "projects", d.old_encoded) for d in descendants],
     )
     if unreadable:
         by_category: dict[str, list[str]] = {}
@@ -1672,11 +2059,12 @@ def main() -> None:
         if os.path.isfile(check_path):
             total_bytes += os.path.getsize(check_path)
     # The project bytes live under the SOURCE claude dir (== dst same-account).
-    old_project_dir_pre = os.path.join(src_claude_dir, "projects", old_encoded)
-    if os.path.isdir(old_project_dir_pre):
-        for root, _, fnames in os.walk(old_project_dir_pre):
-            for fn in fnames:
-                total_bytes += os.path.getsize(os.path.join(root, fn))
+    for encoded in [old_encoded] + [d.old_encoded for d in descendants]:
+        old_project_dir_pre = os.path.join(src_claude_dir, "projects", encoded)
+        if os.path.isdir(old_project_dir_pre):
+            for root, _, fnames in os.walk(old_project_dir_pre):
+                for fn in fnames:
+                    total_bytes += os.path.getsize(os.path.join(root, fn))
     if total_bytes > 100_000_000:  # 100 MB
         warn(
             f"Large dataset ({total_bytes // 1_000_000} MB) — migration may use significant memory"
@@ -1692,48 +2080,26 @@ def main() -> None:
 
     # ── Run all layers ────────────────────────────────────────────────
     global migration_in_progress
-    old_project_dir = os.path.join(dst_claude_dir, "projects", old_encoded)
-    src_project_dir = os.path.join(src_claude_dir, "projects", old_encoded)
-
-    # After layer 1, files live in new_project_dir. In dry-run nothing is moved/copied,
-    # so they remain at the source (old_project_dir same-account, src_project_dir
-    # cross-account); pointing layers 2-4 there keeps dry-run previews accurate.
-    def effective_project_dir() -> str:
-        if os.path.isdir(new_project_dir):
-            return new_project_dir
-        if os.path.isdir(old_project_dir):
-            return old_project_dir
-        if os.path.isdir(src_project_dir):
-            return src_project_dir
-        return new_project_dir  # fallback
+    rewrite = (old_path, new_path, old_encoded, new_encoded)
 
     migration_in_progress = True
     layer_ok = True
-    layers: list[tuple[int, Callable[[], bool]]] = [
-        (
-            1,
-            lambda: migrate_layer1_project_dir(
-                old_encoded, new_encoded, src_claude_dir, dst_claude_dir, copy_mode
-            ),
-        ),
-        (
-            2,
-            lambda: migrate_layer2_jsonl(
-                effective_project_dir(), old_path, new_path, old_encoded, new_encoded
-            ),
-        ),
-        (
-            3,
-            lambda: migrate_layer3_subagents(
-                effective_project_dir(), old_path, new_path, old_encoded, new_encoded
-            ),
-        ),
-        (
-            4,
-            lambda: migrate_layer4_memory(
-                effective_project_dir(), old_path, new_path, old_encoded, new_encoded
-            ),
-        ),
+    # Layers 1-4 run per project dir — the main one, then each confirmed descendant —
+    # before the global layers 5-9, which already cover descendants by path prefix.
+    layers: list[tuple[int, Callable[[], bool]]] = project_dir_layers(
+        old_encoded, new_encoded, src_claude_dir, dst_claude_dir, copy_mode, rewrite
+    )
+    for d in descendants:
+        layers += project_dir_layers(
+            d.old_encoded,
+            d.new_encoded,
+            src_claude_dir,
+            dst_claude_dir,
+            copy_mode,
+            rewrite,
+            label=f" (descendant {d.old_encoded})",
+        )
+    layers += [
         (
             5,
             lambda: migrate_layer5_history(
@@ -1781,6 +2147,8 @@ def main() -> None:
     # ── Post-migration verification ───────────────────────────────────
     if not dry_run and changes:
         verify_no_residual(old_path, new_path, old_encoded, new_encoded)
+        if not copy_mode:
+            verify_descendant_dirs(dst_claude_dir)
 
     # ── Report ────────────────────────────────────────────────────────
     exit_code = EXIT_OK if changes else EXIT_NOOP
