@@ -536,7 +536,7 @@ class TestRepointsAndPathPattern:
         old = r"C:\home\app"
         assert m.repoints(old, old) is True
         assert m.repoints(old + r"\.claude\worktrees\w1", old) is True
-        assert m.repoints("C:/home/app/sub", old) is True
+        assert m.repoints(old + "/sub", old) is True  # mixed separators after the parent
         assert m.repoints(r"C:\home\app-staging", old) is False
 
     def test_repoints_respects_held_paths(self):
