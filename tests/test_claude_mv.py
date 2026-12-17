@@ -276,6 +276,102 @@ class TestEndToEnd:
         assert any("~/.claude" in e or ".claude" in e for e in data["errors"])
 
 
+# ── Directory move (Layer 0) ────────────────────────────────────────
+
+
+class TestMoveDirectory:
+    """When <old> exists and <new> doesn't, claude-mv moves the directory too."""
+
+    def _build(self, tmp: str):
+        home = os.path.join(tmp, "home")
+        work = os.path.realpath(os.path.join(tmp, "work"))
+        old_path = os.path.join(work, "my_app")
+        new_path = os.path.join(work, "moved", "my_app")
+        os.makedirs(old_path)
+        os.makedirs(os.path.dirname(new_path))
+        with open(os.path.join(old_path, "README.md"), "w") as f:
+            f.write("hello\n")
+        proj = os.path.join(home, ".claude", "projects", _encode(old_path))
+        os.makedirs(proj)
+        with open(os.path.join(proj, "session.jsonl"), "w") as f:
+            f.write(json.dumps({"cwd": old_path, "type": "user"}) + "\n")
+        return home, old_path, new_path
+
+    def test_moves_directory_and_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mcp = json.dumps({"mcpServers": {"x": {"command": "x", "cwd": "PLACEHOLDER"}}})
+            home, old, new = self._build(tmp)
+            with open(os.path.join(old, ".mcp.json"), "w") as f:
+                f.write(mcp.replace("PLACEHOLDER", old))
+            r = run_in_home(home, old, new, "--json")
+            assert r.returncode == 0, r.stderr
+            data = json.loads(r.stdout)
+            assert any(c["layer"] == 0 for c in data["changes"])
+            assert not os.path.exists(old)
+            with open(os.path.join(new, "README.md")) as f:
+                assert f.read() == "hello\n"
+            with open(os.path.join(new, ".mcp.json")) as f:
+                assert json.load(f)["mcpServers"]["x"]["cwd"] == new
+            proj = os.path.join(home, ".claude", "projects", _encode(new))
+            with open(os.path.join(proj, "session.jsonl")) as f:
+                assert json.loads(f.readline())["cwd"] == new
+
+    def test_dry_run_moves_nothing_but_previews(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, old, new = self._build(tmp)
+            with open(os.path.join(old, ".mcp.json"), "w") as f:
+                f.write(json.dumps({"cwd": old}))
+            r = run_in_home(home, old, new, "--dry-run", "--json")
+            assert r.returncode == 0, r.stderr
+            layers = {c["layer"] for c in json.loads(r.stdout)["changes"]}
+            assert {0, 1, 7} <= layers  # Layer 7 previewed from the old location
+            assert os.path.isdir(old)
+            assert not os.path.exists(new)
+            with open(os.path.join(old, ".mcp.json")) as f:
+                assert json.load(f)["cwd"] == old
+
+    def test_rollback_moves_directory_back(self):
+        # Invalid .mcp.json referencing old path → Layer 7 validation fails → rollback.
+        with tempfile.TemporaryDirectory() as tmp:
+            home, old, new = self._build(tmp)
+            with open(os.path.join(old, ".mcp.json"), "w") as f:
+                f.write('{"cwd": "' + old + '"')
+            r = run_in_home(home, old, new, "--json")
+            assert r.returncode == 4, r.stderr
+            assert os.path.isfile(os.path.join(old, "README.md"))
+            assert not os.path.exists(new)
+            assert os.path.isdir(os.path.join(home, ".claude", "projects", _encode(old)))
+            assert not os.path.exists(os.path.join(home, ".claude", "projects", _encode(new)))
+
+    def test_missing_parent_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, old, _ = self._build(tmp)
+            new = os.path.join(os.path.dirname(old), "nope", "deeper", "my_app")
+            r = run_in_home(home, old, new, "--json")
+            assert r.returncode == 1
+            assert "Parent of new path does not exist" in json.loads(r.stdout)["errors"][0]
+            assert os.path.isdir(old)
+
+    def test_new_path_that_is_a_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, old, new = self._build(tmp)
+            with open(new, "w") as f:
+                f.write("x")
+            r = run_in_home(home, old, new, "--json")
+            assert r.returncode == 1
+            assert "not a directory" in json.loads(r.stdout)["errors"][0]
+            assert os.path.isdir(old)
+
+    def test_copy_mode_never_moves_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, old, new = self._build(tmp)
+            r = run_in_home(home, old, new, "--copy", "--json")
+            assert r.returncode == 1
+            assert "copy mode" in json.loads(r.stdout)["errors"][0]
+            assert os.path.isdir(old)
+            assert not os.path.exists(new)
+
+
 # ── Readability preflight tests (#2) ─────────────────────────────────
 
 
@@ -1242,6 +1338,151 @@ class TestDescendants:
             r = run_in_home(f["home"], f["old"], new, "--json")
             assert r.returncode == 1, r.stdout + r.stderr
             assert any("collision" in e.lower() for e in json.loads(r.stdout)["errors"])
+            assert _snapshot(f["home"]) == before
+
+
+class TestMoveDirectoryWithDescendants:
+    """Layer 0 (claude-mv moves the directory) combined with worktree descendants.
+
+    The worktrees live inside the project directory, so they move with it; the
+    descendant project dirs under ~/.claude are found from transcript cwd fields and
+    must migrate in the same run, and a rollback must undo all of it.
+    """
+
+    def _build(self, tmp: str) -> dict:
+        """TestDescendants' fixture, with the project not yet moved: it sits at old."""
+        f = TestDescendants()._build(tmp)
+        shutil.move(f["new"], f["old"])  # worktree dirs now physically under old
+        assert os.path.isdir(os.path.join(f["old"], ".claude", "worktrees", WORKTREES[0]))
+        assert not os.path.exists(f["new"])
+        return f
+
+    def test_moves_directory_and_migrates_worktree_descendants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            _write_lines(os.path.join(f["old"], ".mcp.json"), [json.dumps({"cwd": f["old"]})])
+            sib_dir = os.path.join(f["projects"], _encode(f["sibling"]))
+            sib_before = _snapshot(sib_dir)
+            r = run_in_home(f["home"], f["old"], f["new"], "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            data = json.loads(r.stdout)
+            assert any(c["layer"] == 0 for c in data["changes"])
+            # Layer 7 runs after Layer 0, so it finds .mcp.json at the new location.
+            assert json.loads(_read(os.path.join(f["new"], ".mcp.json")))["cwd"] == f["new"]
+            assert not os.path.exists(f["old"])
+            for w in WORKTREES:  # worktree working dirs travelled with the directory
+                assert os.path.isdir(os.path.join(f["new"], ".claude", "worktrees", w))
+            assert len(data["descendants"]) == len(WORKTREES)
+            for i, (wt, new_wt) in enumerate(zip(f["wts"], f["new_wts"], strict=True)):
+                assert not os.path.exists(os.path.join(f["projects"], _encode(wt)))
+                body = _read(os.path.join(f["projects"], _encode(new_wt), f"wt{i}.jsonl"))
+                assert json.loads(body.splitlines()[0])["cwd"] == new_wt
+                assert f["old"] + "/" not in body
+            assert os.path.isfile(
+                os.path.join(f["projects"], _encode(f["new"]), "main-session.jsonl")
+            )
+            assert _snapshot(sib_dir) == sib_before
+
+    def test_held_paths_left_unchanged(self):
+        # A dir shared with a sibling is skipped, and its path stays as it was in
+        # history.jsonl even though the directory itself moved.
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            held = os.path.join(f["old"], "old")
+            sib_dir = os.path.join(f["projects"], _encode(f["sibling"]))
+            _write_lines(os.path.join(sib_dir, "inner.jsonl"), _transcript_lines(held, "s-in"))
+            with open(os.path.join(f["home"], ".claude", "history.jsonl"), "a") as fh:
+                fh.write(json.dumps({"project": held, "display": "hi"}) + "\n")
+            before = _snapshot(sib_dir)
+            r = run_in_home(f["home"], f["old"], f["new"], "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            assert not os.path.exists(f["old"])
+            assert _snapshot(sib_dir) == before
+            projects = [
+                json.loads(line)["project"]
+                for line in _read(os.path.join(f["home"], ".claude", "history.jsonl")).splitlines()
+            ]
+            assert held in projects
+            assert f["new"] + "/old" not in projects
+
+    def test_target_that_is_another_source_aborts_before_the_move(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            inner = os.path.join(f["old"], "v2")
+            os.makedirs(inner)
+            _write_lines(
+                os.path.join(f["projects"], _encode(inner), "i.jsonl"),
+                _transcript_lines(inner, "s-i"),
+            )
+            new = f["old"] + "-v2"  # absent: Layer 0 would create it
+            before = _snapshot(f["home"])
+            r = run_in_home(f["home"], f["old"], new, "--json")
+            assert r.returncode == 1, r.stdout + r.stderr
+            assert any("collision" in e.lower() for e in json.loads(r.stdout)["errors"])
+            assert not os.path.exists(new)
+            assert _snapshot(f["home"]) == before
+
+    def test_encoding_collision_aborts_before_the_move(self):
+        # <new> encodes like another project's dir, which already has transcripts.
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            new = os.path.join(f["home"], "MOVED", "WOOD-SHED")
+            other = os.path.join(f["home"], "MOVED", "WOOD_SHED")
+            assert _encode(new) == _encode(other)
+            _write_lines(
+                os.path.join(f["projects"], _encode(other), "o.jsonl"),
+                _transcript_lines(other, "s-o"),
+            )
+            with open(os.path.join(f["home"], ".claude", "history.jsonl"), "a") as fh:
+                fh.write(json.dumps({"project": other, "display": "hi"}) + "\n")
+            before = _snapshot(f["home"])
+            r = run_in_home(f["home"], f["old"], new, "--json")
+            assert r.returncode == 1, r.stdout + r.stderr
+            assert any("collision" in e.lower() for e in json.loads(r.stdout)["errors"])
+            assert not os.path.exists(new)
+            assert _snapshot(f["home"]) == before
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    def test_unreadable_project_file_aborts_before_the_move(self):
+        # Preflight must look for .mcp.json at old (the dir has not moved yet).
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            mcp = os.path.join(f["old"], ".mcp.json")
+            _write_lines(mcp, [json.dumps({"cwd": f["old"]})])
+            os.chmod(mcp, 0o000)
+            try:
+                r = run_in_home(f["home"], f["old"], f["new"], "--json")
+                assert r.returncode == 1, r.stdout + r.stderr
+                assert ".mcp.json" in " ".join(json.loads(r.stdout)["errors"])
+                assert os.path.isdir(f["old"])
+                assert not os.path.exists(f["new"])
+            finally:
+                os.chmod(mcp, 0o600)
+
+    def test_rollback_after_layer0_restores_directory_and_descendants(self):
+        # Corrupt .claude.json: Layer 6 fails after Layer 0 and every project dir moved.
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            with open(os.path.join(f["home"], ".claude.json"), "w") as fh:
+                fh.write("{ not json")
+            before = _snapshot(f["home"])
+            r = run_in_home(f["home"], f["old"], f["new"], "--json")
+            assert r.returncode == 4, r.stdout + r.stderr  # EXIT_ROLLBACK
+            data = json.loads(r.stdout)
+            assert len(data["descendants"]) == len(WORKTREES)
+            assert os.path.isdir(os.path.join(f["old"], ".claude", "worktrees", WORKTREES[0]))
+            assert not os.path.exists(f["new"])
+            assert _snapshot(f["home"]) == before
+
+    def test_dry_run_previews_descendants_and_moves_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = self._build(tmp)
+            before = _snapshot(f["home"])
+            r = run_in_home(f["home"], f["old"], f["new"], "--dry-run", "--json")
+            assert r.returncode == 0, r.stdout + r.stderr
+            data = json.loads(r.stdout)
+            assert {c["layer"] for c in data["changes"]} >= {0, 1}
+            assert len(data["descendants"]) == len(WORKTREES)
             assert _snapshot(f["home"]) == before
 
 
