@@ -92,14 +92,19 @@ works even if the worktree has since been deleted from disk.
 
 The directory-name encoding is lossy (`/`, `.`, `_` and `-` all become `-`), so a
 sibling such as `~/projects/myapp-old` shares the encoded prefix. A directory is
-only migrated once its real path is confirmed to lie under the old path, from the
-`cwd` fields in its transcripts, a `~/.claude.json` project key or a
-`history.jsonl` entry. A directory that can't be confirmed, or that holds sessions
-for both a descendant and an unrelated path, is left in place with a warning. A
-sibling project is left alone. `--dry-run` lists every descendant it would move,
+only migrated once the `cwd` fields in its own transcripts confirm that its real
+path lies under the old path. A `~/.claude.json` project key or a `history.jsonl`
+entry can rule a directory out, but never moves one on its own: a stale key for a
+deleted worktree and a sibling's memory-only directory can share a name. A
+directory that can't be confirmed, or that holds sessions for both a descendant
+and an unrelated path, is left in place with a warning, and its `history.jsonl`,
+`~/.claude.json` and `sessions/` entries are left pointing at it. A sibling project
+is left alone. `--dry-run` lists every descendant it would move,
 and `--json` reports them under `descendants` and `descendantsSkipped`.
 
-To migrate only the project's own directory, as before, pass `--no-descendants`:
+To migrate only the project's own directory, as before, pass `--no-descendants`.
+As before, references to paths under the old path are still repointed, so their
+directories are left behind under the old names:
 
 ```bash
 claude-mv ~/projects/myapp ~/work/myapp --no-descendants

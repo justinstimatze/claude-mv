@@ -26,7 +26,12 @@ All notable changes to claude-mv are documented here. This project adheres to
   for every directory named `<old_encoded>-…` whose real path is *confirmed* to
   lie under the old path. The evidence is transcript `cwd` fields, `~/.claude.json`
   keys or `history.jsonl` projects, and a confirmed path must also encode exactly
-  to that directory name. Nothing is guessed from the name, which is lossy:
+  to that directory name. Only a transcript `cwd` in the directory itself can move
+  it: a key or history entry alone, which a stale entry for a deleted worktree
+  provides for a sibling's memory-only directory, leaves it skipped as
+  `unconfirmed`. A skipped directory's paths keep their `history.jsonl`,
+  `~/.claude.json` and `sessions/` entries, so those still point at it, and a run
+  aborts if any target name is a skipped directory. Nothing is guessed from the name, which is lossy:
   `/x/app-old` and `/x/app/old` encode alike. Unconfirmable directories, and
   directories holding sessions for both a descendant and another path, are
   skipped with a warning; sibling projects are left alone. Descendants need not
@@ -36,7 +41,7 @@ All notable changes to claude-mv are documented here. This project adheres to
   directory it creates (`copy_created_root` became a list). After a move, any
   confirmed descendant directory still at its old name is reported as residual.
 - **`--no-descendants`** restores the previous behaviour (only the project's own
-  directory).
+  directory; references to paths under it are still repointed).
 - **`--json`** gains `descendants` (`oldEncoded`, `newEncoded`, `oldPaths`,
   `newPaths`) and `descendantsSkipped` (`encoded`, `reason`: `unrelated` /
   `shared` / `unconfirmed`, `paths`). The human report lists them too.

@@ -12,7 +12,8 @@ Flags:
   --from-home SRC_HOME  read source state from another account's home; implies --copy
                         (<old> must be the literal path the source account used)
   --with-history        copy mode only: also carry the project's history.jsonl lines
-  --no-descendants      only migrate the project's own dir, not those of paths under it
+  --no-descendants      only migrate the project's own dir, not those of paths under it;
+                        references to those paths are still repointed, as before
 
 Layers updated:
   1. ~/.claude/projects/<encoded>/          directory rename / deep merge / copy
@@ -104,6 +105,9 @@ class Descendant:
 descendants: list[Descendant] = []
 # candidate dirs sharing the encoded prefix that were NOT migrated, with the reason
 descendants_skipped: list[dict[str, object]] = []
+# paths under old_path whose project dir was skipped: Layers 5, 6 and 9 leave their
+# references alone, so they keep pointing at the dir that is still there
+held_paths: set[str] = set()
 json_mode = False
 dry_run = False
 migration_in_progress = False  # set True during layer execution
@@ -322,9 +326,7 @@ def path_pattern(
     return pattern, mapping
 
 
-def count_paths(
-    text: str, old_path: str, new_path: str, old_encoded: str, new_encoded: str
-) -> int:
+def count_paths(text: str, old_path: str, new_path: str, old_encoded: str, new_encoded: str) -> int:
     """How many old-path references replace_paths would rewrite in text."""
     pattern, mapping = path_pattern(old_path, new_path, old_encoded, new_encoded)
     return sum(1 for m in pattern.finditer(text) if mapping[m.group(0)] != m.group(0))
@@ -845,6 +847,14 @@ def check_encoding_collision(
 _CWD_FIELD = re.compile(r'"cwd"\s*:\s*("(?:[^"\\]|\\.)*")')
 
 
+def repoints(path: str, old_path: str) -> bool:
+    """True if a reference to path moves with old_path: the path itself, or a path
+    under it whose project dir was not skipped (see held_paths)."""
+    if path == old_path:
+        return True
+    return path.startswith(old_path + "/") and path not in held_paths
+
+
 def _transcript_cwds(project_dir: str) -> tuple[set[str], int]:
     """Distinct cwd values recorded in a project dir's *.jsonl files.
 
@@ -940,12 +950,24 @@ def discover_descendants(
             continue
 
         cwds, unreadable = _transcript_cwds(dirpath)
-        evidence = {p for p in cwds if encode_path(p) == dirname}
-        evidence |= known_by_encoding.get(dirname, set())
+        cwd_evidence = {p for p in cwds if encode_path(p) == dirname}
+        evidence = cwd_evidence | known_by_encoding.get(dirname, set())
         mine = sorted(p for p in evidence if p.startswith(under))
         others = sorted(p for p in evidence if not p.startswith(under))
 
-        if mine and not others:
+        if mine and not others and not cwd_evidence:
+            # A .claude.json key or history entry says a path existed, not what this
+            # dir holds: a sibling's memory-only dir and a stale key for a deleted
+            # descendant share one name. Only the dir's own transcripts can move it.
+            warn(
+                f"Skipping {dirname}: only .claude.json or history.jsonl names "
+                f"{', '.join(mine)}; no transcript in it records that cwd, so it may "
+                f"belong to another project. Left in place with its references "
+                f"unchanged — rename it by hand if it belongs to {old_path}."
+            )
+            held_paths.update(mine)
+            descendants_skipped.append({"encoded": dirname, "reason": "unconfirmed", "paths": mine})
+        elif mine and not others:
             new_paths = [new_path + p[len(old_path) :] for p in mine]
             descendants.append(Descendant(dirname, encode_path(new_paths[0]), mine, new_paths))
         elif mine:
@@ -954,6 +976,7 @@ def discover_descendants(
                 f"{old_path} ({', '.join(mine)}) and outside it ({', '.join(others)}). "
                 f"Moving it would break the other project — migrate it by hand."
             )
+            held_paths.update(mine)
             descendants_skipped.append(
                 {"encoded": dirname, "reason": "shared", "paths": mine + others}
             )
@@ -1200,7 +1223,7 @@ def _splice_history_project(stripped: str, old_path: str, new_path: str) -> tupl
     except json.JSONDecodeError:
         return stripped, False
     project = entry.get("project", "")
-    if not (project == old_path or project.startswith(old_path + "/")):
+    if not repoints(project, old_path):
         return stripped, False
     new_project = new_path + project[len(old_path) :]
     old_fragment = json.dumps(project)
@@ -1403,7 +1426,7 @@ def migrate_layer6_claude_json(
 
     # Rename sub-project keys (e.g. /old/path/subdir)
     for key in list(projects.keys()):
-        if key.startswith(old_path + "/"):
+        if key != old_path and repoints(key, old_path):
             new_key = new_path + key[len(old_path) :]
             val_str = json.dumps(projects.pop(key))
             val_str = path_pattern.sub(lambda m: new_path, val_str)
@@ -1451,7 +1474,7 @@ def _layer6_inject(
     src_projects = src_data.get("projects", {})
     entries: list[tuple[str, object]] = []
     for key, val in src_projects.items():
-        if key == old_path or key.startswith(old_path + "/"):
+        if repoints(key, old_path):
             new_key = new_path + key[len(old_path) :]
             entries.append((new_key, val))
 
@@ -1556,7 +1579,7 @@ def migrate_layer9_sessions(old_path: str, new_path: str) -> bool:
             continue
 
         cwd = data.get("cwd", "")
-        if cwd != old_path and not cwd.startswith(old_path + "/"):
+        if not repoints(cwd, old_path):
             continue
 
         # Check if PID is dead (only update stale sessions)
@@ -1921,6 +1944,8 @@ def main() -> None:
     # extends old_path, e.g. app -> app-v2 next to a real descendant app/v2).
     renames = [(old_encoded, new_encoded)] + [(d.old_encoded, d.new_encoded) for d in descendants]
     sources = {src for src, dst in renames if src != dst}
+    # a skipped dir holding a descendant's sessions is a source left in place
+    sources |= {str(s["encoded"]) for s in descendants_skipped if s["reason"] != "unrelated"}
     for src, dst in renames:
         if src != dst and dst in sources:
             die(
