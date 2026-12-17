@@ -54,3 +54,23 @@ jobs:
         run: python claude-mv --version
       - name: Tests
         run: python -m pytest tests/ -v --tb=short
+
+  test-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install pytest
+      - name: Syntax check
+        run: python -c "import py_compile; py_compile.compile('claude-mv', doraise=True)"
+      - name: Version
+        run: python claude-mv --version
+      - name: Tests
+        run: python -m pytest tests/ -v --tb=short

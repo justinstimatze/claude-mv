@@ -9,6 +9,15 @@ import tempfile
 
 import pytest
 
+IS_WINDOWS = sys.platform == "win32"
+# os.geteuid does not exist on Windows; evaluating it lazily keeps collection safe there.
+IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+
+needs_mode_bits = pytest.mark.skipif(
+    IS_WINDOWS, reason="POSIX mode bits: Windows chmod only toggles the read-only flag"
+)
+not_root = pytest.mark.skipif(IS_ROOT, reason="root bypasses file permissions")
+
 SCRIPT = os.path.join(os.path.dirname(__file__), "..", "claude-mv")
 
 
@@ -23,7 +32,28 @@ def run_claude_mv(*args: str, check: bool = False) -> subprocess.CompletedProces
 
 
 def _encode(path: str) -> str:
-    return "".join("-" if ch in "/._-" else ch for ch in path)
+    chars = "/\\:._-" if IS_WINDOWS else "/._-"
+    return "".join("-" if ch in chars else ch for ch in path)
+
+
+def _j(path: str) -> str:
+    """A path as it appears inside a JSON string (backslashes doubled on Windows)."""
+    return json.dumps(path)[1:-1]
+
+
+def _fake_home_env(home: str) -> dict[str, str]:
+    """Child environment whose home directory is `home` on every platform.
+
+    POSIX reads HOME; Windows' expanduser reads USERPROFILE (HOME is ignored).
+    """
+    env = os.environ.copy()
+    env["HOME"] = home
+    env["USERPROFILE"] = home
+    drive, tail = os.path.splitdrive(home)
+    if drive:
+        env["HOMEDRIVE"] = drive
+        env["HOMEPATH"] = tail
+    return env
 
 
 def run_in_home(
@@ -34,8 +64,7 @@ def run_in_home(
     env_overrides lets a test alter the child environment — e.g. PATH="" to
     hide getfacl and exercise the no-acl-tools fallback path.
     """
-    env = os.environ.copy()
-    env["HOME"] = home
+    env = _fake_home_env(home)
     if env_overrides:
         env.update(env_overrides)
     return subprocess.run(
@@ -262,9 +291,9 @@ class TestEndToEnd:
     def test_no_claude_dir(self):
         """Should handle missing ~/.claude gracefully."""
         # Use a path where ~/.claude doesn't exist
-        env = os.environ.copy()
-        env["HOME"] = os.path.join(self.tmpdir, "nohome")
-        os.makedirs(env["HOME"])
+        nohome = os.path.join(self.tmpdir, "nohome")
+        os.makedirs(nohome)
+        env = _fake_home_env(nohome)
         r = subprocess.run(
             [sys.executable, SCRIPT, self.old_path, self.new_path, "--json"],
             capture_output=True,
@@ -302,7 +331,7 @@ class TestMoveDirectory:
             mcp = json.dumps({"mcpServers": {"x": {"command": "x", "cwd": "PLACEHOLDER"}}})
             home, old, new = self._build(tmp)
             with open(os.path.join(old, ".mcp.json"), "w") as f:
-                f.write(mcp.replace("PLACEHOLDER", old))
+                f.write(mcp.replace("PLACEHOLDER", _j(old)))
             r = run_in_home(home, old, new, "--json")
             assert r.returncode == 0, r.stderr
             data = json.loads(r.stdout)
@@ -335,7 +364,7 @@ class TestMoveDirectory:
         with tempfile.TemporaryDirectory() as tmp:
             home, old, new = self._build(tmp)
             with open(os.path.join(old, ".mcp.json"), "w") as f:
-                f.write('{"cwd": "' + old + '"')
+                f.write('{"cwd": "' + _j(old) + '"')
             r = run_in_home(home, old, new, "--json")
             assert r.returncode == 4, r.stderr
             assert os.path.isfile(os.path.join(old, "README.md"))
@@ -392,7 +421,8 @@ class TestReadabilityPreflight:
         os.chmod(transcript, transcript_mode)
         return home, old_path, new_path, transcript
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    @needs_mode_bits
+    @not_root
     def test_unreadable_blocks_migration(self):
         # 0o000, owned by us → 'mode' category → chmod remediation, no false
         # ACL-mask claim.
@@ -410,7 +440,8 @@ class TestReadabilityPreflight:
             finally:
                 os.chmod(transcript, 0o600)  # let TemporaryDirectory clean up
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    @needs_mode_bits
+    @not_root
     def test_fallback_heuristic_recommends_setfacl_without_getfacl(self):
         # Mode 0o044 (owner no read, group/other read advertised) with getfacl
         # hidden via PATH="" → 'mask?' fallback → must steer to setfacl, since
@@ -426,7 +457,7 @@ class TestReadabilityPreflight:
             finally:
                 os.chmod(transcript, 0o600)
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    @not_root
     def test_readable_files_pass_preflight(self):
         with tempfile.TemporaryDirectory() as tmp:
             home, old, new, _ = self._build(tmp, 0o600)
@@ -440,7 +471,8 @@ class TestAclMaskDetection:
     """Precise getfacl-based mask-clamp detection (replaces the old mode-bit
     heuristic that over-claimed 'mask' for any group/other read bit)."""
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX ACLs (setfacl/getfacl) do not exist on Windows")
+    @not_root
     def test_detects_real_mask_clamp_and_clears_normal_file(self):
         mod = _load_module()
         with tempfile.TemporaryDirectory() as tmp:
@@ -587,13 +619,13 @@ class TestCrossAccount:
             assert os.path.isfile(dst_transcript)
             with open(dst_transcript) as f:
                 body = f.read()
-            assert new in body
-            assert old not in body
+            assert _j(new) in body
+            assert _j(old) not in body
 
             # Source is untouched (copy, not move).
             assert os.path.isfile(os.path.join(src_proj, "session.jsonl"))
             with open(os.path.join(src_proj, "session.jsonl")) as f:
-                assert old in f.read()
+                assert _j(old) in f.read()
 
             # Destination .claude.json gained the injected project key, kept its own.
             with open(os.path.join(dst_home, ".claude.json")) as f:
@@ -640,7 +672,7 @@ class TestCrossAccount:
             assert not os.path.exists(dst_proj)
             # Source is fully intact.
             with open(os.path.join(src_proj, "session.jsonl")) as f:
-                assert old in f.read()
+                assert _j(old) in f.read()
 
     def test_rollback_merge_case_keeps_preexisting_dst_files(self):
         # When the destination project dir ALREADY exists, rollback must unlink only
@@ -798,8 +830,8 @@ class TestWithHistory:
             # Source history is untouched (still references old, no new line).
             with open(os.path.join(src_home, ".claude", "history.jsonl")) as f:
                 src_body = f.read()
-            assert old in src_body
-            assert new not in src_body
+            assert _j(old) in src_body
+            assert _j(new) not in src_body
 
     def test_with_history_rejected_outside_copy_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1091,12 +1123,12 @@ class TestDescendants:
                 assert lines[1]["message"]["content"][0]["input"]["file_path"] == (
                     new_wt + "/README.md"
                 )
-                assert f["old"] + "/" not in body
+                assert _j(f["old"]) + "/" not in body
             # Nested subagent transcript rewritten too.
             sub = os.path.join(
                 f["projects"], _encode(f["new_wts"][0]), "wt0", "subagents", "agent-a.jsonl"
             )
-            assert f["new_wts"][0] in _read(sub)
+            assert _j(f["new_wts"][0]) in _read(sub)
             # Main project still migrates exactly as before.
             assert os.path.isfile(
                 os.path.join(f["projects"], _encode(f["new"]), "main-session.jsonl")
@@ -1131,7 +1163,7 @@ class TestDescendants:
             assert skipped[_encode(f["sibling"])]["reason"] == "unrelated"
             assert f["sibling"] not in str(data["descendants"])
             # The sibling's history and .claude.json entries keep their path.
-            assert f["sibling"] in _read(os.path.join(f["home"], ".claude", "history.jsonl"))
+            assert _j(f["sibling"]) in _read(os.path.join(f["home"], ".claude", "history.jsonl"))
             with open(os.path.join(f["home"], ".claude.json")) as fh:
                 assert f["sibling"] in json.load(fh)["projects"]
 
@@ -1227,7 +1259,7 @@ class TestDescendants:
             assert r.returncode == 0, r.stdout + r.stderr
             data = json.loads(r.stdout)
             assert os.path.isfile(os.path.join(target, "already-there.jsonl"))
-            assert f["new_wts"][1] in _read(os.path.join(target, "wt1.jsonl"))
+            assert _j(f["new_wts"][1]) in _read(os.path.join(target, "wt1.jsonl"))
             assert not os.path.exists(os.path.join(f["projects"], _encode(f["wts"][1])))
             assert any(
                 "Deep-merged" in str(c["description"]) and c["layer"] == 1 for c in data["changes"]
@@ -1242,8 +1274,8 @@ class TestDescendants:
             for i, (wt, new_wt) in enumerate(zip(f["wts"], f["new_wts"], strict=True)):
                 assert _snapshot(os.path.join(f["projects"], _encode(wt))) == before[wt]
                 copied = _read(os.path.join(f["projects"], _encode(new_wt), f"wt{i}.jsonl"))
-                assert new_wt in copied
-                assert wt not in copied
+                assert _j(new_wt) in copied
+                assert _j(wt) not in copied
 
     def test_rollback_restores_everything_on_later_failure(self):
         # Corrupt .claude.json makes Layer 6 fail AFTER every project dir moved.
@@ -1377,7 +1409,7 @@ class TestMoveDirectoryWithDescendants:
                 assert not os.path.exists(os.path.join(f["projects"], _encode(wt)))
                 body = _read(os.path.join(f["projects"], _encode(new_wt), f"wt{i}.jsonl"))
                 assert json.loads(body.splitlines()[0])["cwd"] == new_wt
-                assert f["old"] + "/" not in body
+                assert _j(f["old"]) + "/" not in body
             assert os.path.isfile(
                 os.path.join(f["projects"], _encode(f["new"]), "main-session.jsonl")
             )
@@ -1403,7 +1435,7 @@ class TestMoveDirectoryWithDescendants:
                 for line in _read(os.path.join(f["home"], ".claude", "history.jsonl")).splitlines()
             ]
             assert held in projects
-            assert f["new"] + "/old" not in projects
+            assert os.path.join(f["new"], "old") not in projects
 
     def test_target_that_is_another_source_aborts_before_the_move(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1442,7 +1474,8 @@ class TestMoveDirectoryWithDescendants:
             assert not os.path.exists(new)
             assert _snapshot(f["home"]) == before
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses file permissions")
+    @needs_mode_bits
+    @not_root
     def test_unreadable_project_file_aborts_before_the_move(self):
         # Preflight must look for .mcp.json at old (the dir has not moved yet).
         with tempfile.TemporaryDirectory() as tmp:
@@ -1522,7 +1555,7 @@ class TestRewriteIdempotent:
             r = run_in_home(home, old, new, "--json")
             assert r.returncode == 0, r.stdout + r.stderr
             after_first = self._transcript(home, new)
-            assert new + "/README.md" in after_first
+            assert _j(new) + "/README.md" in after_first
             assert _encode(new) + "/memory" in after_first
             assert new_name + "-" + new_name.split("-")[-1] not in after_first
 
@@ -1541,7 +1574,7 @@ class TestRewriteIdempotent:
             r = run_in_home(home, old, new, "--json")
             assert r.returncode == 0, r.stdout + r.stderr
             assert _read(already) == before
-            assert new + "/README.md" in self._transcript(home, new)
+            assert _j(new) + "/README.md" in self._transcript(home, new)
 
 
 class TestDescendantConfirmation:
@@ -1586,7 +1619,7 @@ class TestDescendantConfirmation:
                 "descendantsSkipped"
             ]
             assert os.path.isdir(sib_dir)
-            assert not os.path.exists(os.path.join(f["projects"], _encode(f["new"] + "/old")))
+            assert not os.path.exists(os.path.join(f["projects"], _encode(os.path.join(f["new"], "old"))))
             keys = json.loads(_read(os.path.join(f["home"], ".claude.json")))["projects"]
             assert stale in keys  # held: still points at the dir that is still there
             assert f["new"] in keys
@@ -1630,10 +1663,10 @@ class TestDescendantConfirmation:
             _write_lines(
                 os.path.join(projects, _encode(old), "m.jsonl"), _transcript_lines(old, "s")
             )
-            held = os.path.join(projects, _encode(old + "/v2"))
+            held = os.path.join(projects, _encode(os.path.join(old, "v2")))
             _write_lines(os.path.join(held, "memory", "MEMORY.md"), ["- v2 notes"])
             with open(os.path.join(home, ".claude.json"), "w") as fh:
-                json.dump({"projects": {old: {}, old + "/v2": {}}}, fh)
+                json.dump({"projects": {old: {}, os.path.join(old, "v2"): {}}}, fh)
             before = _snapshot(home)
             r = run_in_home(home, old, new)
             assert r.returncode != 0
@@ -1654,7 +1687,7 @@ class TestDescendantConfirmation:
             r = run_in_home(f["home"], f["old"], f["new"], "--json")
             assert r.returncode == 0, r.stdout + r.stderr
             assert [x["oldPaths"] for x in json.loads(r.stdout)["descendants"]] == [[wt]]
-            assert os.path.isdir(os.path.join(f["projects"], _encode(f["new"] + "/wt")))
+            assert os.path.isdir(os.path.join(f["projects"], _encode(os.path.join(f["new"], "wt"))))
 
     def test_descendant_target_owned_by_another_project_aborts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1684,7 +1717,7 @@ class TestDescendantConfirmation:
             d = os.path.join(f["projects"], _encode(p1))
             _write_lines(os.path.join(d, "1.jsonl"), _transcript_lines(p1, "s1"))
             _write_lines(os.path.join(d, "2.jsonl"), _transcript_lines(p2, "s2"))
-            moved = f["new"] + "/a.b"
+            moved = os.path.join(f["new"], "a.b")
             _write_lines(
                 os.path.join(f["projects"], _encode(moved), "3.jsonl"),
                 _transcript_lines(moved, "s3"),
@@ -1694,9 +1727,9 @@ class TestDescendantConfirmation:
             assert r.returncode == 0, r.stdout + r.stderr
             assert [x["oldPaths"] for x in json.loads(r.stdout)["descendants"]] == [[p1, p2]]
 
+    @needs_mode_bits
+    @not_root
     def test_unreadable_descendant_transcript_blocks_migration(self):
-        if os.geteuid() == 0:
-            pytest.skip("root reads everything")
         with tempfile.TemporaryDirectory() as tmp:
             f = self._home(tmp)
             wt = os.path.join(f["old"], "wt")
