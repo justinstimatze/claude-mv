@@ -27,6 +27,8 @@ All notable changes to claude-mv are documented here. This project adheres to
   Refused (nothing touched) when `<new>`'s parent doesn't exist, when `<new>` exists
   but isn't a directory, in copy mode (`--copy`/`--from-home`), and in single-path
   auto-detect mode. Warns when the caller's working directory was inside `<old>`.
+  Descendant project dirs (git worktrees, which live inside the moved directory) are
+  discovered and migrated in the same run, and a rollback moves the directory back too.
 
 - **Descendant project directories (git worktrees) are migrated.** Paths under the
   moved project, such as `<project>/.claude/worktrees/<name>`, have their own
