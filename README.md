@@ -135,6 +135,18 @@ claude-mv ~/projects/myapp ~/work/myapp --no-descendants
   resume a session, so an old path in them has no effect. The transcripts it does
   resume from live under `~/.claude/projects/` and are covered by layers 1-3.
 
+## Known Gaps
+
+Claude Code does read these, and claude-mv doesn't update them yet:
+
+- **Local plugin marketplaces** -- if the project you move is itself a marketplace
+  added from its folder, its plugins stop loading (`cache-miss`), because
+  `~/.claude/plugins/known_marketplaces.json` and `~/.claude/settings.json` keep the
+  old path. To fix it, run `claude plugin marketplace add <new-path>`.
+- **Plugins installed with `--scope local` or `--scope project`** -- they keep
+  loading, but `claude plugin uninstall` says they aren't installed, because
+  `~/.claude/plugins/installed_plugins.json` records the old project path.
+
 ## Exit Codes
 
 | Code | Meaning |
