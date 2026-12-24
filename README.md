@@ -127,6 +127,14 @@ directories are left behind under the old names:
 claude-mv ~/projects/myapp ~/work/myapp --no-descendants
 ```
 
+## What It Leaves Alone
+
+- **Remote Control logs** -- `~/.claude/child-logs/bridge-transcript-*.jsonl`. When
+  `claude remote-control` runs a session, it appends that session's output here, `cwd`
+  included. Claude Code writes these files but doesn't read them back to find or
+  resume a session, so an old path in them has no effect. The transcripts it does
+  resume from live under `~/.claude/projects/` and are covered by layers 1-3.
+
 ## Exit Codes
 
 | Code | Meaning |
